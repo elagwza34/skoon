@@ -63,6 +63,14 @@ import {
 } from '../src/lib/staff-shifts'
 import { floatMovementSchema } from '../src/lib/staff-float'
 import { canManageProductRecipe, productRecipeInput } from '../src/lib/product-recipe-input'
+import { countDraftProgress } from '../src/lib/inventory-presentation'
+
+test('stock count draft saves entered lines and preserves the difference between zero and blank', () => {
+  assert.deepEqual(countDraftProgress([
+    { id: '1', countedQuantity: '0' }, { id: '2', countedQuantity: ' ' }, { id: '3', countedQuantity: '12.125' },
+  ]), { lines: [{ lineId: '1', countedQuantity: 0 }, { lineId: '3', countedQuantity: 12.125 }], missing: 1, invalid: 0 })
+  assert.equal(countDraftProgress([{ id: '1', countedQuantity: '-1' }, { id: '2', countedQuantity: '0.0001' }]).invalid, 2)
+})
 
 test('recipe management is restricted to owners and inventory-authorized managers', () => {
   assert.equal(canManageProductRecipe('owner', []), true)

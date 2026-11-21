@@ -2,7 +2,7 @@
 
 import { useMemo, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -12,8 +12,11 @@ import { Segmented } from '@/components/ui/segmented'
 import { formatNumber, formatRelative } from '@/lib/format'
 import type { InventoryBatchRow, InventoryMovement, InventoryRow } from '@/lib/staff-inventory'
 import { NewStockIngredient } from './new-stock-ingredient'
+import { Modal } from '@/components/ui/modal'
+import { inventoryDate, inventoryQuantity } from '@/lib/inventory-presentation'
 
 type MovementKind = 'inbound' | 'outbound' | 'adjustment'
+const movementLabels: Record<string, string> = { inbound: 'استلام', outbound: 'صرف', adjustment: 'تسوية جرد', consumption: 'استهلاك طلب', waste: 'هدر' }
 
 /**
  * Inventory board — real stock levels + movement history from the DB.
@@ -135,17 +138,18 @@ export function InventoryBoard({
       </div>
 
       {success ? (
-        <p className="rounded-md bg-success/10 px-3 py-2 text-sm text-success">{success}</p>
+        <p role="status" className="rounded-md bg-success/10 px-3 py-2 text-sm text-success">{success}</p>
       ) : null}
       {error && !activeId ? (
-        <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>
+        <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>
       ) : null}
 
       {canManage && activeId ? (
-        <Card className="border-primary/40">
+        <Modal aria-labelledby="stock-movement-title" onClose={closeMovement} dismissible={!saving} className="fixed inset-0 grid place-items-center bg-black/40 p-3">
+        <Card className="max-h-[90dvh] w-full max-w-xl overflow-y-auto">
           <CardHeader className="flex-row items-center justify-between">
-            <CardTitle>حركة مخزون — {items.find((i) => i.id === activeId)?.name ?? ''}</CardTitle>
-            <Button size="sm" variant="ghost" onClick={closeMovement} aria-label="إغلاق">
+            <h2 id="stock-movement-title" className="font-semibold">حركة مخزون · {items.find((i) => i.id === activeId)?.name ?? ''}</h2>
+            <Button size="sm" variant="ghost" onClick={closeMovement} aria-label="إغلاق" disabled={saving}>
               <Icon name="close" size={16} />
             </Button>
           </CardHeader>
@@ -179,7 +183,7 @@ export function InventoryBoard({
               />
             </label>
             {error ? (
-              <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>
+              <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>
             ) : null}
             <div className="flex items-center gap-2">
               <Button size="sm" disabled={saving} onClick={submitMovement}>
@@ -191,68 +195,78 @@ export function InventoryBoard({
             </div>
           </CardContent>
         </Card>
+        </Modal>
       ) : null}
 
       <Card>
         <CardHeader className="flex-row items-center justify-between">
-          <CardTitle>الأصناف ({formatNumber(rows.length)})</CardTitle>
+          <div>
+            <h2 className="font-semibold">رصيد الأصناف ({formatNumber(rows.length)})</h2>
+            <p className="text-sm text-muted-foreground">المتاح = الرصيد الفعلي − الكمية المحجوزة للطلبات.</p>
+          </div>
         </CardHeader>
         <CardContent>
           {rows.length === 0 ? (
-            <EmptyState icon="inventory" title="لا توجد أصناف مطابقة" description="جرّب بحثاً آخر أو أضف أصنافاً من قاعدة البيانات." />
+            <EmptyState icon="inventory" title="لا توجد أصناف مطابقة" description="غيّر البحث أو الفلتر. لإضافة مكوّن جديد، استخدم زر إضافة صنف مخزون." />
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-border text-xs text-muted-foreground">
-                    <th className="px-2 py-2 text-start font-medium">الصنف</th>
-                    <th className="px-2 py-2 text-start font-medium">الفعلي</th>
-                    <th className="px-2 py-2 text-start font-medium">المحجوز</th>
-                    <th className="px-2 py-2 text-start font-medium">المتاح</th>
-                    <th className="px-2 py-2 text-start font-medium">الحد الأدنى</th>
-                    <th className="px-2 py-2 text-start font-medium">الحالة</th>
-                    {canManage ? <th className="px-2 py-2 text-start font-medium">إجراء</th> : null}
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((i) => (
-                    <tr key={i.id} className="border-b border-border/50 last:border-0 hover:bg-accent/40">
-                      <td className="px-2 py-2.5 font-medium text-foreground">{i.name}
-                        {i.branchName && <span className="block text-xs text-muted-foreground">{i.branchName}</span>}
-                      </td>
-                      <td className="px-2 py-2.5 text-muted-foreground">{formatNumber(Number(i.qty), 3)} {i.unit}</td>
-                      <td className="px-2 py-2.5 text-muted-foreground">{formatNumber(Number(i.reservedQty), 3)} {i.unit}</td>
-                      <td className="px-2 py-2.5 font-medium text-foreground">{formatNumber(Number(i.availableQty), 3)} {i.unit}</td>
-                      <td className="px-2 py-2.5 text-muted-foreground">{i.minQty != null ? `${formatNumber(Number(i.minQty), 2)} ${i.unit}` : '—'}</td>
-                      <td className="px-2 py-2.5">
-                        <Badge tone={i.isLow ? 'warning' : 'success'}>{i.isLow ? 'منخفض' : 'متوفر'}</Badge>
-                      </td>
-                      {canManage ? (
-                        <td className="px-2 py-2.5">
-                          <Button size="sm" variant="outline" onClick={() => openMovement(i.id)}>
-                            <Icon name="plus" size={14} /> حركة
-                          </Button>
-                        </td>
-                      ) : null}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <ul className="divide-y divide-border">
+              {rows.map(item => (
+                <li key={item.id} className="grid gap-2 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_auto] sm:items-center">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="break-words font-semibold">{item.name}</h3>
+                      <Badge tone={item.isLow ? 'warning' : 'success'}>{item.isLow ? 'منخفض' : 'متوفر'}</Badge>
+                    </div>
+                    {item.branchName && <p className="text-xs text-muted-foreground">{item.branchName}</p>}
+                  </div>
+                  <dl className="grid grid-cols-2 gap-x-2 gap-y-1 text-sm min-[480px]:grid-cols-4">
+                    {[
+                      { label: 'المتاح', value: item.availableQty },
+                      { label: 'الفعلي', value: item.qty },
+                      { label: 'المحجوز', value: item.reservedQty },
+                      { label: 'حد التنبيه', value: item.minQty },
+                    ].map(({ label, value }) => (
+                      <div key={label} className="min-w-0">
+                        <dt className="text-xs text-muted-foreground">{label}</dt>
+                        <dd className={label === 'المتاح' ? 'font-bold tabular-nums' : 'tabular-nums'}>
+                          {value === null ? '—' : <><bdi>{inventoryQuantity(value)}</bdi> {item.unit}</>}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                  {canManage && <Button size="sm" variant="outline" className="justify-self-start" aria-label={`تسجيل حركة: ${item.name}`} onClick={() => openMovement(item.id)}>تسجيل حركة</Button>}
+                </li>
+              ))}
+            </ul>
           )}
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader><CardTitle>دفعات المخزون — FEFO فعلي / FIFO تكلفة</CardTitle></CardHeader>
-        <CardContent>{batches.length === 0 ? <p className="text-sm text-muted-foreground">لا توجد دفعات متاحة.</p> : <div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr className="border-b border-border text-xs text-muted-foreground"><th className="p-2 text-start">الصنف</th><th className="p-2 text-start">المتبقي</th><th className="p-2 text-start">تكلفة FIFO</th><th className="p-2 text-start">الانتهاء</th><th className="p-2 text-start">المورد</th><th className="p-2 text-start">الحالة</th></tr></thead><tbody>{batches.map((b) => <tr key={b.id} className="border-b border-border/50"><td className="p-2">{b.itemName}</td><td className="p-2">{formatNumber(Number(b.remainingQty), 2)}</td><td className="p-2">{formatNumber(Number(b.unitCost), 2)} × {formatNumber(Number(b.remainingCostQty), 2)}</td><td className="p-2">{b.expiresAt ? new Date(b.expiresAt).toLocaleDateString('ar-EG') : '—'}</td><td className="p-2">{b.supplierReference ?? '—'}</td><td className="p-2"><Badge tone={b.state === 'expired' ? 'destructive' : b.state === 'expiring' ? 'warning' : 'success'}>{b.state === 'expired' ? 'منتهية' : b.state === 'expiring' ? 'قريبة الانتهاء' : 'متاحة'}</Badge></td></tr>)}</tbody></table></div>}</CardContent>
-      </Card>
+      <details className="rounded-xl border border-border bg-card">
+        <summary className="cursor-pointer p-3 font-medium">الدفعات والصلاحية ({formatNumber(batches.length)})</summary>
+        <div className="border-t border-border px-3 text-sm">
+          <p className="py-2 text-muted-foreground">الصرف من الأقرب انتهاءً أولًا. التكلفة تُحسب من أقدم استلام أولًا.</p>
+          {!batches.length && <p className="pb-3">لا توجد دفعات متاحة.</p>}
+          <ul className="divide-y divide-border">
+            {batches.map(batch => (
+              <li key={batch.id} className="space-y-1 py-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong>{batch.itemName}</strong>
+                  <Badge tone={batch.state === 'expired' ? 'destructive' : batch.state === 'expiring' ? 'warning' : 'success'}>
+                    {batch.state === 'expired' ? 'منتهية' : batch.state === 'expiring' ? 'قريبة الانتهاء' : 'متاحة'}
+                  </Badge>
+                </div>
+                <p>متبقّي {inventoryQuantity(batch.remainingQty)} · انتهاء {inventoryDate(batch.expiresAt)}</p>
+                <p className="break-words text-muted-foreground">تكلفة الوحدة {formatNumber(Number(batch.unitCost), 4)} · رصيد التكلفة {inventoryQuantity(batch.remainingCostQty)} · المورد {batch.supplierReference ?? '—'}</p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </details>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>أحدث الحركات</CardTitle>
-        </CardHeader>
-        <CardContent>
+      <details className="rounded-xl border border-border bg-card">
+        <summary className="cursor-pointer p-3 font-medium">أحدث الحركات ({formatNumber(movements.length)})</summary>
+        <div className="border-t border-border px-3">
           {movements.length === 0 ? (
             <p className="py-2 text-center text-sm text-muted-foreground">لا توجد حركات مسجلة بعد.</p>
           ) : (
@@ -261,18 +275,18 @@ export function InventoryBoard({
                 <li key={m.id} className="flex items-center justify-between gap-3 py-2.5 text-sm">
                   <span className="flex min-w-0 flex-col">
                     <span className="font-medium text-foreground">{m.itemName}</span>
-                    <span className="text-xs text-muted-foreground">{m.type}{m.reason ? ` · ${m.reason}` : ''}</span>
+                    <span className="break-words text-xs text-muted-foreground">{movementLabels[m.type] ?? m.type}{m.reason ? ` · ${m.reason}` : ''}</span>
                   </span>
                   <span className="flex shrink-0 flex-col items-end">
-                    <span className="font-medium">{formatNumber(Number(m.qty), 3)}</span>
+                    <span className="font-medium">{inventoryQuantity(m.qty)}</span>
                     <span className="text-xs text-muted-foreground">{formatRelative(new Date(m.createdAt))}</span>
                   </span>
                 </li>
               ))}
             </ul>
           )}
-        </CardContent>
-      </Card>
+        </div>
+      </details>
     </div>
   )
 }
