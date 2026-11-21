@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
+import { recipeEntityId } from '@/lib/product-recipe-input'
 
 /**
  * Inventory engine used only from authoritative order transactions.
@@ -42,37 +43,69 @@ async function activeReservedQuantity(tx: Tx, inventoryItemId: bigint) {
   return round3(rows.reduce((sum, row) => sum + Number(row.quantity) - Number(row.consumedQuantity) - Number(row.releasedQuantity), 0))
 }
 
-/** Builds recipe ingredient demand, or one direct packaged-stock demand. */
+export function selectedModifierIds(snapshot: Prisma.JsonValue | undefined): bigint[] {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || !Array.isArray(snapshot.groups)) return []
+  const ids = new Set<bigint>()
+  for (const option of snapshot.groups) {
+    if (option && typeof option === 'object' && !Array.isArray(option) && typeof option.optionId === 'string'
+      && recipeEntityId.safeParse(option.optionId).success) ids.add(BigInt(option.optionId))
+  }
+  return [...ids]
+}
+
+/** Builds demand from the product or size, plus selected extras. */
 async function orderDemand(tx: Tx, orderId: bigint, onlyItemId?: bigint): Promise<Demand[]> {
   const lines = await tx.orderItem.findMany({
     where: { orderId, isVoided: false, ...(onlyItemId ? { id: onlyItemId } : {}) },
     select: {
-      id: true, quantity: true,
+      id: true, quantity: true, optionsSnapshot: true,
       productVariant: { select: { inventoryMappings: { select: { inventoryItemId: true, quantity: true } } } },
       product: { select: {
-        inventoryItemId: true,
+        inventoryItemId: true, branchId: true,
         recipes: { where: { isActive: true, deletedAt: null }, select: { yieldQuantity: true, items: { select: { inventoryItemId: true, quantity: true, wastePercent: true } } } },
       } },
     },
   })
+  const selections = lines.map(line => selectedModifierIds(line.optionsSnapshot))
+  const optionIds = [...new Set(selections.flat())]
+  const modifierMappings = optionIds.length ? await tx.modifierInventoryMapping.findMany({
+    where: { optionId: { in: optionIds } },
+    select: { optionId: true, inventoryItemId: true, quantity: true, inventoryItem: { select: { branchId: true } } },
+  }) : []
+  const mappingsByOption = new Map<bigint, typeof modifierMappings>()
+  for (const mapping of modifierMappings) {
+    const rows = mappingsByOption.get(mapping.optionId) ?? []
+    rows.push(mapping)
+    mappingsByOption.set(mapping.optionId, rows)
+  }
   const demands: Demand[] = []
-  for (const line of lines) {
+  for (const [lineIndex, line] of lines.entries()) {
+    const amounts = new Map<bigint, number>()
+    const add = (id: bigint, quantity: number) => amounts.set(id, (amounts.get(id) ?? 0) + quantity)
     const variantMappings = line.productVariant?.inventoryMappings ?? []
-    if (variantMappings.length) {
-      for (const mapping of variantMappings) demands.push({ orderItemId: line.id, inventoryItemId: mapping.inventoryItemId, quantity: round3(Number(mapping.quantity) * line.quantity) })
-      continue
-    }
     const recipe = line.product.recipes[0]
-    if (recipe) {
+    if (variantMappings.length) {
+      for (const mapping of variantMappings) add(mapping.inventoryItemId, Number(mapping.quantity))
+    } else if (recipe) {
       if (line.product.inventoryItemId) throw new StockError('المنتج لا يمكن أن يملك وصفة ومخزونًا مباشرًا معًا', 422)
       const yieldQuantity = Number(recipe.yieldQuantity)
       if (yieldQuantity <= 0) throw new StockError('كمية إنتاج الوصفة غير صالحة', 422)
       for (const ingredient of recipe.items) {
-        const qty = Number(ingredient.quantity) * line.quantity / yieldQuantity * (1 + Number(ingredient.wastePercent) / 100)
-        demands.push({ orderItemId: line.id, inventoryItemId: ingredient.inventoryItemId, quantity: round3(qty) })
+        add(ingredient.inventoryItemId, Number(ingredient.quantity) / yieldQuantity * (1 + Number(ingredient.wastePercent) / 100))
       }
     } else if (line.product.inventoryItemId) {
-      demands.push({ orderItemId: line.id, inventoryItemId: line.product.inventoryItemId, quantity: line.quantity })
+      add(line.product.inventoryItemId, 1)
+    }
+    for (const id of selections[lineIndex]) {
+      for (const mapping of mappingsByOption.get(id) ?? []) {
+        if (mapping.inventoryItem.branchId !== line.product.branchId) throw new StockError('ربط مخزون الإضافة خارج فرع المنتج.', 422)
+        add(mapping.inventoryItemId, Number(mapping.quantity))
+      }
+    }
+    for (const [inventoryItemId, perUnit] of amounts) {
+      const quantity = round3(perUnit * line.quantity)
+      if (quantity <= 0) throw new StockError('مقدار أحد المكونات أقل من دقة المخزون.', 422)
+      demands.push({ orderItemId: line.id, inventoryItemId, quantity })
     }
   }
   return demands
@@ -85,6 +118,7 @@ async function orderDemand(tx: Tx, orderId: bigint, onlyItemId?: bigint): Promis
  */
 export async function reserveOrderInventory(tx: Tx, orderId: bigint): Promise<void> {
   const demand = await orderDemand(tx, orderId)
+  await setDispatchInventorySnapshot(tx, orderId, demand)
   if (!demand.length) return
   const order = await tx.order.findUnique({ where: { id: orderId }, select: { branchId: true } })
   if (!order) throw new StockError('الطلب غير موجود', 404)
@@ -108,7 +142,7 @@ export async function reserveOrderInventory(tx: Tx, orderId: bigint): Promise<vo
     const usablePhysical = batches.reduce((sum, b) => sum + Number(b.remainingQuantity), 0)
     const usableCost = batches.reduce((sum, b) => sum + Number(b.remainingCostQuantity), 0)
     const available = onHand - reserved
-    if (total.quantity > available + 1e-9 || total.quantity > usablePhysical + 1e-9 || total.quantity > usableCost + 1e-9) {
+    if (total.quantity > available + 1e-9 || total.quantity > usablePhysical - reserved + 1e-9 || total.quantity > usableCost - reserved + 1e-9) {
       throw new StockError('المخزون المتاح غير كافٍ أو يحتاج إلى طبقة رصيد افتتاحي موثقة', 422)
     }
   }
@@ -120,6 +154,7 @@ export async function reserveOrderInventory(tx: Tx, orderId: bigint): Promise<vo
  * stable id order so concurrent kitchen/waiter work cannot over-reserve stock. */
 export async function reserveOrderItemInventory(tx: Tx, orderId: bigint, orderItemId: bigint): Promise<void> {
   const demand = await orderDemand(tx, orderId, orderItemId)
+  await setDispatchInventorySnapshot(tx, orderId, demand, orderItemId)
   if (!demand.length) return
   const order = await tx.order.findUnique({ where: { id: orderId }, select: { branchId: true } })
   if (!order) throw new StockError('الطلب غير موجود', 404)
@@ -137,11 +172,23 @@ export async function reserveOrderItemInventory(tx: Tx, orderId: bigint, orderIt
     ])
     const usablePhysical = batches.reduce((sum, batch) => sum + Number(batch.remainingQuantity), 0)
     const usableCost = batches.reduce((sum, batch) => sum + Number(batch.remainingCostQuantity), 0)
-    if (total.quantity > onHand - reserved + 1e-9 || total.quantity > usablePhysical + 1e-9 || total.quantity > usableCost + 1e-9) {
+    if (total.quantity > onHand - reserved + 1e-9 || total.quantity > usablePhysical - reserved + 1e-9 || total.quantity > usableCost - reserved + 1e-9) {
       throw new StockError('المخزون المتاح غير كافٍ للعمل الإضافي', 422)
     }
   }
   await tx.inventoryReservation.createMany({ data: demand.map((entry) => ({ orderItemId: entry.orderItemId, inventoryItemId: entry.inventoryItemId, branchId: order.branchId, quantity: entry.quantity.toFixed(3) })) })
+}
+
+async function setDispatchInventorySnapshot(tx: Tx, orderId: bigint, demand: Demand[], orderItemId?: bigint) {
+  const trackedIds = [...new Set(demand.map(item => item.orderItemId))]
+  const scope = { orderId, isVoided: false, ...(orderItemId ? { id: orderItemId } : {}) }
+  if (trackedIds.length) {
+    await tx.orderItem.updateMany({ where: { ...scope, id: { in: trackedIds } }, data: { inventoryTrackedAtDispatch: true } })
+  }
+  await tx.orderItem.updateMany({
+    where: { ...scope, ...(trackedIds.length ? { id: { notIn: trackedIds } } : {}) },
+    data: { inventoryTrackedAtDispatch: false },
+  })
 }
 
 /** Release the proportional unconsumed reservation for removed menu units. */
@@ -213,7 +260,7 @@ export async function consumeOrderReservations(
     // not its ingredient reservations (an untracked line has none).
     const lines = await tx.orderItem.findMany({
       where: { orderId, isVoided: false },
-      select: { id: true, quantity: true, servedQuantity: true },
+      select: { id: true, quantity: true, servedQuantity: true, inventoryTrackedAtDispatch: true },
     })
     for (const line of lines) {
       const id = line.id.toString()
@@ -226,11 +273,14 @@ export async function consumeOrderReservations(
     }
     if (requestedItems && servedDeltas.size !== requestedByItem.size) throw new StockError('صنف التقديم غير موجود أو ملغى', 409)
     const withoutReservations = new Set([...servedDeltas.keys()].filter((id) => !reservations.some((r) => r.orderItemId.toString() === id)))
-    if (withoutReservations.size) {
+    const missing = lines.filter(line => withoutReservations.has(line.id.toString()))
+    if (missing.some(line => line.inventoryTrackedAtDispatch === true)) throw new StockError('الصنف يحتاج حجز مخزون قبل التقديم', 409)
+    const legacy = new Set(missing.filter(line => line.inventoryTrackedAtDispatch == null).map(line => line.id.toString()))
+    if (legacy.size) {
       // Missing reservations for a tracked line are an error, never permission
       // to serve without stock consumption. Genuine untracked products pass.
       const demand = await orderDemand(tx, orderId)
-      if (demand.some((entry) => withoutReservations.has(entry.orderItemId.toString()))) throw new StockError('الصنف يحتاج حجز مخزون قبل التقديم', 409)
+      if (demand.some(entry => legacy.has(entry.orderItemId.toString()))) throw new StockError('الصنف يحتاج حجز مخزون قبل التقديم', 409)
     }
   }
   for (const reservation of reservations) {

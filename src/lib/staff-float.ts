@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client'
 import { toCents } from '@/lib/finance-metrics'
 import { z } from 'zod'
 import { createHash } from 'node:crypto'
@@ -25,11 +26,16 @@ async function lockCashierShiftForMovement(tx: FinancialTransaction, shiftId: bi
   }
 }
 
+const cashBranchId = z.string().refine(value => (
+  /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9_223_372_036_854_775_807n
+))
+const cashBranchInput = z.union([cashBranchId, z.number().int().positive().safe()]).optional()
+
 export const floatMovementSchema = z.object({
   amount: z.coerce.number().positive().max(9_999_999),
   direction: z.enum(['addition', 'withdrawal']),
   reason: z.string().trim().min(3).max(255),
-  branchId: z.coerce.number().int().positive().optional(),
+  branchId: cashBranchInput,
   idempotencyKey: z.string().trim().min(8).max(100).optional(),
 })
 
@@ -143,7 +149,7 @@ export async function establishFixedFloatBaseline(session: StaffSession, input: 
     confirmed: z.literal(true),
     reconcileFromNow: z.boolean().optional(),
     idempotencyKey: z.string().trim().min(8).max(100).optional(),
-    branchId: z.coerce.number().int().positive().optional(),
+    branchId: cashBranchInput,
   }).safeParse(input)
   if (!parsed.success) throw new FloatError('مطلوب: المبلغ، سبب واضح، وتأكيد الجرد الفعلي')
   const branchId = session.branchId ? BigInt(session.branchId) : BigInt(parsed.data.branchId ?? 0)
@@ -151,7 +157,8 @@ export async function establishFixedFloatBaseline(session: StaffSession, input: 
   const key = parsed.data.idempotencyKey ?? createHash('sha256').update(`${session.id}:${Date.now()}:${Math.random()}`).digest('hex')
   const fingerprint = createHash('sha256').update(JSON.stringify({ branchId: branchId.toString(), amount: parsed.data.amount, reason: parsed.data.reason, reconcileFromNow: !!parsed.data.reconcileFromNow })).digest('hex')
   return prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('fixed-float-baseline:' || ${branchId.toString()}))`
+    // Transfers must fall wholly before or after the reconciliation snapshot.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('shared-float:' || ${branchId.toString()}))`
     const prior = await tx.financialOperation.findUnique({ where: { branchId_actorId_operationType_idempotencyKey: { branchId, actorId: session.id, operationType: 'fixed_float_baseline', idempotencyKey: key } } })
     if (prior) { if (prior.fingerprint !== fingerprint) throw new FloatError('تم إعادة استخدام مفتاح العملية مع بيانات مختلفة', 409); return prior.result }
     const existing = await tx.financialMovement.findFirst({ where: { branchId, type: 'fixed_float_baseline' } })
@@ -205,10 +212,9 @@ export async function establishFixedFloatBaseline(session: StaffSession, input: 
   })
 }
 
-export async function getFixedFloatBoard(session: StaffSession): Promise<FixedFloatBoard> {
+export async function getFixedFloatBoard(session: StaffSession, requestedBranchId?: string): Promise<FixedFloatBoard> {
   if (!hasAtLeast(session.role, ROLE.MANAGER)) throw new FloatError('Forbidden', 403)
-  const branchId = session.branchId ? BigInt(session.branchId) : await firstBranchId()
-  if (!branchId || !staffCanAccessBranch(session, branchId)) throw new FloatError('Forbidden', 403)
+  const branchId = await resolveCashBranch(session, requestedBranchId)
   const movements = await prisma.financialMovement.findMany({
     where: { branchId },
     orderBy: { occurredAt: 'desc' },
@@ -347,38 +353,60 @@ export interface MainSafeSummary {
   movements: { id: string; type: string; amount: string; source: string; destination: string; reason: string; occurredAt: string; actor: string | null }[]
 }
 
+async function resolveCashBranch(session: StaffSession, requestedBranchId?: string) {
+  const raw = requestedBranchId ?? session.branchId
+  if (!raw || !cashBranchId.safeParse(raw).success) {
+    throw new FloatError('اختر فرعًا صالحًا', 400)
+  }
+  const branchId = BigInt(raw)
+  if ((session.branchId && raw !== session.branchId) || !staffCanAccessBranch(session, branchId)) {
+    throw new FloatError('غير مصرح بالوصول إلى هذا الفرع', 403)
+  }
+  const branch = await prisma.cafeBranch.findFirst({ where: { id: branchId, isActive: true }, select: { id: true } })
+  if (!branch) throw new FloatError('الفرع غير متاح', 404)
+  return branch.id
+}
+
+function validateMainSafeAmount(amount: number) {
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 99_999_999.99) {
+    throw new FloatError('المبلغ خارج النطاق المسموح', 400)
+  }
+  const money = new Prisma.Decimal(amount)
+  if (money.decimalPlaces() > 2) throw new FloatError('أدخل المبلغ بالجنيه وبحد أقصى منزلتين عشريتين', 400)
+  return money
+}
+
 /** Read-only Main Safe balance and history (manager+). */
-export async function getMainSafeSummary(session: StaffSession): Promise<MainSafeSummary> {
+export async function getMainSafeSummary(session: StaffSession, requestedBranchId?: string): Promise<MainSafeSummary> {
   if (!hasAtLeast(session.role, ROLE.MANAGER)) throw new FloatError('Forbidden', 403)
-  const branchId = session.branchId ? BigInt(session.branchId) : await firstBranchId()
-  if (!branchId || !staffCanAccessBranch(session, branchId)) throw new FloatError('Forbidden', 403)
+  const branchId = await resolveCashBranch(session, requestedBranchId)
   const movements = await prisma.financialMovement.findMany({
     where: {
       branchId,
+      status: 'posted',
       type: { in: ['main_safe_deposit', 'main_safe_withdrawal', 'fixed_float_addition_reversal'] },
     },
     orderBy: { occurredAt: 'desc' },
 
     select: { id: true, type: true, amount: true, sourceAccount: true, destinationAccount: true, reason: true, occurredAt: true, actor: { select: { name: true } } },
   })
-  const deposits = movements.filter((m) => (m.type === 'main_safe_deposit' || m.type === 'fixed_float_addition_reversal')).reduce((n, m) => n + Number(m.amount), 0)
-  const withdrawals = movements.filter((m) => m.type === 'main_safe_withdrawal').reduce((n, m) => n + Number(m.amount), 0)
+  const deposits = movements.filter((m) => (m.type === 'main_safe_deposit' || m.type === 'fixed_float_addition_reversal')).reduce((total, movement) => total.plus(movement.amount), new Prisma.Decimal(0))
+  const withdrawals = movements.filter((m) => m.type === 'main_safe_withdrawal').reduce((total, movement) => total.plus(movement.amount), new Prisma.Decimal(0))
   return {
     branchId: branchId.toString(),
-    balance: (deposits - withdrawals).toFixed(2),
+    balance: deposits.minus(withdrawals).toFixed(2),
     deposits: deposits.toFixed(2),
     withdrawals: withdrawals.toFixed(2),
-    movements: movements.slice(0, 300).map((m) => ({ id: m.id.toString(), type: m.type, amount: Number(m.amount).toFixed(2), source: m.sourceAccount, destination: m.destinationAccount, reason: m.reason, occurredAt: m.occurredAt.toISOString(), actor: m.actor?.name ?? null })),
+    movements: movements.slice(0, 300).map((m) => ({ id: m.id.toString(), type: m.type, amount: m.amount.toFixed(2), source: m.sourceAccount, destination: m.destinationAccount, reason: m.reason, occurredAt: m.occurredAt.toISOString(), actor: m.actor?.name ?? null })),
   }
 }
 
 /** Deposit into Main Safe — Owner only (opening balance / manual funding). */
-export async function depositToMainSafe(session: StaffSession, amount: number, reason: string, idempotencyKey?: string): Promise<{ id: string; occurredAt: string }> {
+export async function depositToMainSafe(session: StaffSession, amount: number, reason: string, idempotencyKey?: string, requestedBranchId?: string): Promise<{ id: string; occurredAt: string }> {
   if (session.role !== ROLE.OWNER) throw new FloatError('غير مصرح — الإيداع في الخزنة الرئيسية للمالك فقط', 403)
-  if (!Number.isFinite(amount) || amount <= 0) throw new FloatError('المبلغ غير صالح', 400)
+  const money = validateMainSafeAmount(amount)
   if (!reason.trim() || reason.trim().length < 3) throw new FloatError('السبب مطلوب (3 أحرف على الأقل)', 400)
-  const branchId = session.branchId ? BigInt(session.branchId) : await firstBranchId()
-  if (!branchId || !staffCanAccessBranch(session, branchId)) throw new FloatError('Forbidden', 403)
+  const branchId = await resolveCashBranch(session, requestedBranchId)
 
   const key = validatedOperationKey(idempotencyKey)
   const operationType = 'main_safe_deposit'
@@ -400,14 +428,14 @@ export async function depositToMainSafe(session: StaffSession, amount: number, r
     const movement = await tx.financialMovement.create({
       data: {
         branchId, type: 'main_safe_deposit', status: 'posted',
-        amount: amount.toFixed(2), sourceAccount: 'EXTERNAL_FUNDING', destinationAccount: 'MAIN_SAFE',
+        amount: money.toFixed(2), sourceAccount: 'EXTERNAL_FUNDING', destinationAccount: 'MAIN_SAFE',
         actorId: session.id, reason: reason.trim(),
       },
       select: { id: true, occurredAt: true },
     })
     await tx.auditLog.create({ data: {
       userId: session.id, branchId, action: 'main_safe.deposit', entityType: 'financial_movement', entityId: movement.id,
-      newValues: { amount: amount.toFixed(2), reason: reason.trim() },
+      newValues: { amount: money.toFixed(2), reason: reason.trim() },
     } })
     const result = { id: movement.id.toString(), occurredAt: movement.occurredAt.toISOString() }
     await tx.financialOperation.create({ data: { branchId, actorId: session.id, operationType, idempotencyKey: key, fingerprint, result } })
@@ -416,12 +444,11 @@ export async function depositToMainSafe(session: StaffSession, amount: number, r
 }
 
 /** Withdraw from Main Safe — Owner only. Manager must not physically withdraw cash. */
-export async function withdrawFromMainSafe(session: StaffSession, amount: number, reason: string, idempotencyKey?: string): Promise<{ id: string; occurredAt: string }> {
+export async function withdrawFromMainSafe(session: StaffSession, amount: number, reason: string, idempotencyKey?: string, requestedBranchId?: string): Promise<{ id: string; occurredAt: string }> {
   if (session.role !== ROLE.OWNER) throw new FloatError('غير مصرح — السحب من الخزنة الرئيسية للمالك فقط', 403)
-  if (!Number.isFinite(amount) || amount <= 0) throw new FloatError('Invalid amount', 400)
+  const money = validateMainSafeAmount(amount)
   if (!reason.trim() || reason.trim().length < 3) throw new FloatError('Reason required', 400)
-  const branchId = session.branchId ? BigInt(session.branchId) : await firstBranchId()
-  if (!branchId || !staffCanAccessBranch(session, branchId)) throw new FloatError('Forbidden', 403)
+  const branchId = await resolveCashBranch(session, requestedBranchId)
 
   const key = validatedOperationKey(idempotencyKey)
   const operationType = 'main_safe_withdrawal'
@@ -445,20 +472,20 @@ export async function withdrawFromMainSafe(session: StaffSession, amount: number
       tx.financialMovement.aggregate({ where: { branchId, type: { in: ['main_safe_deposit', 'fixed_float_addition_reversal'] }, status: 'posted' }, _sum: { amount: true } }),
       tx.financialMovement.aggregate({ where: { branchId, type: 'main_safe_withdrawal', status: 'posted' }, _sum: { amount: true } }),
     ])
-    const currentBalance = Number(deposits._sum.amount ?? 0) - Number(withdrawals._sum.amount ?? 0)
-    if (amount > currentBalance) throw new FloatError('رصيد الخزنة الرئيسية غير كافٍ', 409)
+    const currentBalance = new Prisma.Decimal(deposits._sum.amount ?? 0).minus(withdrawals._sum.amount ?? 0)
+    if (money.gt(currentBalance)) throw new FloatError('رصيد الخزنة الرئيسية غير كافٍ', 409)
 
     const movement = await tx.financialMovement.create({
       data: {
         branchId, type: 'main_safe_withdrawal', status: 'posted',
-        amount: amount.toFixed(2), sourceAccount: 'MAIN_SAFE', destinationAccount: 'OPERATIONAL_EXPENSE',
+        amount: money.toFixed(2), sourceAccount: 'MAIN_SAFE', destinationAccount: 'OPERATIONAL_EXPENSE',
         actorId: session.id, reason: reason.trim(),
       },
       select: { id: true, occurredAt: true },
     })
     await tx.auditLog.create({ data: {
       userId: session.id, branchId, action: 'main_safe.withdrawal', entityType: 'financial_movement', entityId: movement.id,
-      newValues: { amount: amount.toFixed(2), reason: reason.trim() },
+      newValues: { amount: money.toFixed(2), reason: reason.trim() },
     } })
     const result = { id: movement.id.toString(), occurredAt: movement.occurredAt.toISOString() }
     await tx.financialOperation.create({ data: { branchId, actorId: session.id, operationType, idempotencyKey: key, fingerprint, result } })
@@ -467,12 +494,11 @@ export async function withdrawFromMainSafe(session: StaffSession, amount: number
 }
 
 /** Transfer from Main Safe to Fixed Float — Owner only. Manager must not physically move cash. */
-export async function transferMainSafeToFixedFloat(session: StaffSession, amount: number, reason: string, idempotencyKey?: string): Promise<{ withdrawalId: string; additionId: string }> {
+export async function transferMainSafeToFixedFloat(session: StaffSession, amount: number, reason: string, idempotencyKey?: string, requestedBranchId?: string): Promise<{ withdrawalId: string; additionId: string }> {
   if (session.role !== ROLE.OWNER) throw new FloatError('غير مصرح — التحويل من الخزنة الرئيسية للمالك فقط', 403)
-  if (!Number.isFinite(amount) || amount <= 0) throw new FloatError('Invalid amount', 400)
+  const money = validateMainSafeAmount(amount)
   if (!reason.trim() || reason.trim().length < 3) throw new FloatError('Reason required', 400)
-  const branchId = session.branchId ? BigInt(session.branchId) : await firstBranchId()
-  if (!branchId || !staffCanAccessBranch(session, branchId)) throw new FloatError('Forbidden', 403)
+  const branchId = await resolveCashBranch(session, requestedBranchId)
 
   const key = validatedOperationKey(idempotencyKey)
   const operationType = 'main_safe_to_fixed_float'
@@ -497,14 +523,14 @@ export async function transferMainSafeToFixedFloat(session: StaffSession, amount
       tx.financialMovement.aggregate({ where: { branchId, type: { in: ['main_safe_deposit', 'fixed_float_addition_reversal'] }, status: 'posted' }, _sum: { amount: true } }),
       tx.financialMovement.aggregate({ where: { branchId, type: 'main_safe_withdrawal', status: 'posted' }, _sum: { amount: true } }),
     ])
-    const currentBalance = Number(deposits._sum.amount ?? 0) - Number(withdrawals._sum.amount ?? 0)
-    if (amount > currentBalance) throw new FloatError('رصيد الخزنة الرئيسية غير كافٍ للتحويل', 409)
+    const currentBalance = new Prisma.Decimal(deposits._sum.amount ?? 0).minus(withdrawals._sum.amount ?? 0)
+    if (money.gt(currentBalance)) throw new FloatError('رصيد الخزنة الرئيسية غير كافٍ للتحويل', 409)
 
     // Withdrawal from Main Safe
     const withdrawal = await tx.financialMovement.create({
       data: {
         branchId, type: 'main_safe_withdrawal', status: 'posted',
-        amount: amount.toFixed(2), sourceAccount: 'MAIN_SAFE', destinationAccount: 'FLOAT_TRANSFER',
+        amount: money.toFixed(2), sourceAccount: 'MAIN_SAFE', destinationAccount: 'FLOAT_TRANSFER',
         actorId: session.id, reason: reason.trim(),
       },
       select: { id: true, occurredAt: true },
@@ -514,7 +540,7 @@ export async function transferMainSafeToFixedFloat(session: StaffSession, amount
     const addition = await tx.financialMovement.create({
       data: {
         branchId, type: 'fixed_float_addition', status: 'posted',
-        amount: amount.toFixed(2), sourceAccount: 'FLOAT_TRANSFER', destinationAccount: 'FIXED_FLOAT',
+        amount: money.toFixed(2), sourceAccount: 'FLOAT_TRANSFER', destinationAccount: 'FIXED_FLOAT',
         metadata: { transferWithdrawalId: withdrawal.id.toString() },
         actorId: session.id, reason: reason.trim(),
       },
@@ -523,7 +549,7 @@ export async function transferMainSafeToFixedFloat(session: StaffSession, amount
 
     await tx.auditLog.create({ data: {
       userId: session.id, branchId, action: 'main_safe.to_fixed_float', entityType: 'financial_movement', entityId: withdrawal.id,
-      newValues: { amount: amount.toFixed(2), reason: reason.trim(), withdrawalId: withdrawal.id.toString(), additionId: addition.id.toString() },
+      newValues: { amount: money.toFixed(2), reason: reason.trim(), withdrawalId: withdrawal.id.toString(), additionId: addition.id.toString() },
     } })
 
     const result = { withdrawalId: withdrawal.id.toString(), additionId: addition.id.toString() }

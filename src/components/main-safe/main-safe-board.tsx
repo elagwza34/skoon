@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input'
 import { formatCurrency } from '@/lib/format'
 import type { MainSafeSummary } from '@/lib/staff-float'
 
-export function MainSafeBoard({ summary, isOwner }: { summary: MainSafeSummary; isOwner: boolean }) {
+export function MainSafeBoard({ summary, branchName, isOwner }: { summary: MainSafeSummary; branchName: string; isOwner: boolean }) {
   const router = useRouter()
   const [, transition] = useTransition()
   const [amount, setAmount] = useState('')
@@ -19,9 +19,11 @@ export function MainSafeBoard({ summary, isOwner }: { summary: MainSafeSummary; 
   const idempotencyKey = useRef(crypto.randomUUID())
 
   async function run(action: 'deposit' | 'withdraw' | 'transfer_to_fixed_float') {
-    const value = Number(amount)
-    if (!Number.isFinite(value) || value <= 0 || reason.trim().length < 3) {
-      setError('أدخل مبلغًا موجبًا وسببًا واضحًا (3 أحرف على الأقل).')
+    const value = amount.trim()
+      .replace(/[٠-٩۰-۹]/g, digit => String(digit.charCodeAt(0) - (digit <= '٩' ? '٠' : '۰').charCodeAt(0)))
+      .replace('٫', '.')
+    if (!/^\d{1,8}(?:\.\d{1,2})?$/.test(value) || Number(value) <= 0 || reason.trim().length < 3) {
+      setError('أدخل مبلغًا موجبًا بمنزلتين عشريتين على الأكثر، وسببًا من 3 أحرف على الأقل.')
       return
     }
     setBusy(true)
@@ -31,7 +33,7 @@ export function MainSafeBoard({ summary, isOwner }: { summary: MainSafeSummary; 
       const response = await fetch('/api/staff/main-safe', {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'idempotency-key': idempotencyKey.current },
-        body: JSON.stringify({ action, amount: value, reason: reason.trim(), idempotencyKey: idempotencyKey.current }),
+        body: JSON.stringify({ action, branchId: summary.branchId, amount: value, reason: reason.trim() }),
       })
       const data = await response.json().catch(() => ({}))
       if (!response.ok) throw new Error(data.error || 'فشلت العملية')
@@ -48,10 +50,11 @@ export function MainSafeBoard({ summary, isOwner }: { summary: MainSafeSummary; 
   }
 
   return (
-    <main dir="rtl" className="min-h-dvh bg-background p-3 sm:p-5">
+    <section dir="rtl">
       <div className="mx-auto flex max-w-[1200px] flex-col gap-4">
         <header className="rounded-xl border bg-card p-4">
           <h1 className="text-xl font-bold">الخزنة الرئيسية</h1>
+          <p className="mt-1 text-sm font-semibold">الفرع: {branchName}</p>
           <p className="mt-1 text-sm text-muted-foreground">عرض الرصيد والحركات. الإيداع/السحب/التحويل إلى العهدة الثابتة متاح للمالك فقط.</p>
         </header>
 
@@ -75,8 +78,8 @@ export function MainSafeBoard({ summary, isOwner }: { summary: MainSafeSummary; 
                 <Button variant="destructive" disabled={busy} onClick={() => void run('withdraw')}>سحب من الخزنة</Button>
               </div>
               {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
-              {success ? <p className="text-sm text-success">{success}</p> : null}
-              <p className="text-xs text-muted-foreground">ملاحظة: «إضافة من الخزنة» في صفحة العهدة الثابتة تسحب من رصيد الخزنة الرئيسية. إذا ظهر «رصيد الخزنة الرئيسية غير كافٍ» نفّذ إيداعًا هنا أولًا بالمبلغ المطلوب (مع سبب موثّق).</p>
+              {success ? <p role="status" className="text-sm text-success">{success}</p> : null}
+              <p className="text-xs text-muted-foreground">«إضافة من الخزنة» تخصم من رصيد الخزنة الرئيسية. لو الرصيد غير كافٍ، راجع النقد الفعلي وسجّل الإيداعات التي تمت بالفعل فقط.</p>
             </CardContent>
           </Card>
         ) : (
@@ -104,6 +107,6 @@ export function MainSafeBoard({ summary, isOwner }: { summary: MainSafeSummary; 
           </CardContent>
         </Card>
       </div>
-    </main>
+    </section>
   )
 }

@@ -3,3 +3,4 @@ export const CONTACT_MAP_IMG =
 
 export const CONTACT_PIN_IMG =
   'https://lh3.googleusercontent.com/aida-public/AB6AXuB_0ZoHblLkyuREK4mZGaJqK3XkF4aoT_E7MOgK2DtOy414AoFQrsoInVALeWfwMH3rTyXdZkYvViRretD5rNLUv6pWo3elnkPf0Lj-QLLM44gpANuxcUF9UGYG2i_aeBMHgGgfVGEVZTy7o_5rWBtKRk1jEkSuAvanRU7niHzVtfwPjRgT_bRpiuLNW3yu99vkTMD-eaxIu3R8BqzDcGmW5fG4wQKDFzmbuVzXXmSAXniBKleghqEA3g'
+export const whatsappLink = 'https://wa.me/201500379339'

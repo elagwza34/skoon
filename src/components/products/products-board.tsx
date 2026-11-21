@@ -14,6 +14,7 @@ import { Icon } from '@/components/ui/icon'
 import { formatCurrency } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import type { StaffCatalog } from '@/lib/staff-catalog'
+import { ProductRecipeModal } from './product-recipe-modal'
 
 /**
  * Products board — real branch catalog from the DB.
@@ -43,6 +44,7 @@ export function ProductsBoard({
   initialQuery = '',
   selectedProductId,
   canEdit,
+  canManageRecipe = false,
   canToggle,
   canManageCategories = false,
   canCreateCategories = false,
@@ -52,6 +54,7 @@ export function ProductsBoard({
   selectedProductId?: string
   catalog: StaffCatalog
   canEdit: boolean
+  canManageRecipe?: boolean
   canToggle?: boolean
   canManageCategories?: boolean
   canCreateCategories?: boolean
@@ -69,6 +72,7 @@ export function ProductsBoard({
 
   // Product create/edit form state (owner/manager)
   const [showForm, setShowForm] = useState(false)
+  const [recipeProduct, setRecipeProduct] = useState<StaffCatalog['products'][number] | null>(null)
   useEffect(() => { if (error && showForm) formError.current?.focus() }, [error, showForm])
   const [draft, setDraft] = useState<ProductDraft>(EMPTY_DRAFT)
   const [createBranchId, setCreateBranchId] = useState(branches.length === 1 ? branches[0].id : '')
@@ -249,7 +253,7 @@ export function ProductsBoard({
         categoryId: draft.categoryId,
         isAvailable: draft.isAvailable,
         taxRate,
-        inventoryItemId: draft.inventoryItemId || null,
+        ...(!isEdit && canManageRecipe ? { inventoryItemId: draft.inventoryItemId || null } : {}),
         ...(draft.modifierGroupIds?.length ? { modifierGroupIds: draft.modifierGroupIds } : { modifierGroupIds: [] }),
         ...(draft.attributeIds.length ? {
           attributes: draft.attributeIds.map((attributeId) => ({ attributeId, isRequired: true, minSelections: 1, maxSelections: 1 })),
@@ -385,7 +389,7 @@ export function ProductsBoard({
                 value={draft.taxRate} onChange={(e) => setDraft({ ...draft, taxRate: e.target.value })}
                 aria-label="Tax rate" />
             </label>
-            <label className="flex flex-col gap-1 text-sm">
+            {!draft.id && canManageRecipe && <label className="flex flex-col gap-1 text-sm">
               <span className="text-muted-foreground">Inventory mapping</span>
               <select value={draft.inventoryItemId} onChange={(e) => setDraft({ ...draft, inventoryItemId: e.target.value })}
                 aria-label="Inventory mapping"
@@ -393,7 +397,7 @@ export function ProductsBoard({
                 <option value="">No direct inventory item</option>
                 {formInventoryItems.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
               </select>
-            </label>
+            </label>}
             {!draft.id && branches.length > 1 ? (
               <label className="flex flex-col gap-1 text-sm">
                 <span className="text-muted-foreground">الفرع</span>
@@ -655,6 +659,7 @@ export function ProductsBoard({
         </Card>
       ) : null}
 
+      {recipeProduct && <ProductRecipeModal product={recipeProduct} onClose={() => setRecipeProduct(null)} onSaved={refresh} />}
       {rows.length === 0 ? (
         <EmptyState icon="products" title="لا توجد منتجات مطابقة" description="جرّب بحثاً أو تصنيفاً آخر." />
       ) : (
@@ -670,10 +675,11 @@ export function ProductsBoard({
                   {p.isAvailable ? 'متاح' : 'غير متاح'}
                 </Badge>
               </CardHeader>
-              <CardContent className="flex items-center justify-between gap-2">
+              <CardContent className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-base font-bold text-primary">{formatCurrency(Number(p.price))}</span>
-                {canEdit || canToggle ? (
-                  <div className="flex items-center gap-2">
+                {canEdit || canToggle || canManageRecipe ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canManageRecipe && <Button size="sm" variant="outline" aria-label={`الريسبي والمخزون: ${p.name}`} onClick={() => setRecipeProduct(p)}>الريسبي والمخزون</Button>}
                     {canEdit ? (
                       <Button
                         size="sm" variant="ghost" onClick={() => openEdit(p)}

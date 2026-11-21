@@ -33,7 +33,7 @@ export function FixedFloatBoard({ board }: { board: FixedFloatBoard }) {
       const response = await fetch('/api/staff/fixed-float', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ idempotencyKey: requestIdentity.current.key, direction, amount: Number(amount), reason, branchId: Number(board.branchId) }),
+        body: JSON.stringify({ idempotencyKey: requestIdentity.current.key, direction, amount: Number(amount), reason, branchId: board.branchId }),
       })
       const data = await response.json().catch(() => ({}))
       if (!response.ok) throw new Error(data.error || 'تعذر تسجيل الحركة')
@@ -62,7 +62,7 @@ export function FixedFloatBoard({ board }: { board: FixedFloatBoard }) {
           reason: baselineReason.trim(),
           confirmed: true,
           reconcileFromNow,
-          branchId: Number(board.branchId),
+          branchId: board.branchId,
           idempotencyKey: crypto.randomUUID(),
         }),
       })
@@ -113,7 +113,7 @@ export function FixedFloatBoard({ board }: { board: FixedFloatBoard }) {
           <Button disabled={busy} onClick={() => void post('addition')}>إضافة من الخزنة</Button>
           <Button variant="destructive" disabled={busy || board.requiresReconciliation} onClick={() => void post('withdrawal')}>سحب من العهدة</Button>
           {error ? <p className="w-full text-sm text-destructive">{error}</p> : null}
-          <p className="w-full text-xs text-muted-foreground">«إضافة من الخزنة» تسحب من رصيد <Link href="/main-safe" className="text-primary underline">الخزنة الرئيسية</Link>. إذا كان الرصيد غير كافٍ نفّذ إيداعًا في الخزنة الرئيسية أولًا.</p>
+          <p className="w-full text-xs text-muted-foreground">«إضافة من الخزنة» تخصم من رصيد <Link href={`/main-safe?branchId=${board.branchId}`} className="text-primary underline">الخزنة الرئيسية للفرع</Link>. لو الرصيد غير كافٍ، راجع النقد الفعلي وسجّل الإيداعات التي تمت بالفعل فقط.</p>
         </CardContent>
       </Card>
 

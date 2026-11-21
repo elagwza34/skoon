@@ -1,7 +1,9 @@
 import Image from 'next/image'
 import QRCode from 'qrcode'
+import wifiQr from '../../../public/guest-wifi-qr.jpeg'
 
 import { PublicIcon } from '@/components/public/public-icon'
+import { whatsappLink } from './contact-data'
 export default async function SocialQRSection() {
   const platforms = [
     {
@@ -10,7 +12,7 @@ export default async function SocialQRSection() {
       desc: 'تابع صفحتنا وأحدث أخبارنا',
       link: 'https://web.facebook.com/profile.php?id=61594909603821',
       qrNote: 'امسح الكود لزيارة صفحتنا',
-      qrImage: 'https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=https://web.facebook.com/profile.php?id=61594909603821',
+      generateQr: true,
     },
     {
       name: 'إنستغرام',
@@ -25,30 +27,33 @@ export default async function SocialQRSection() {
       desc: 'شاهد فيديوهاتنا ولحظات التحضير',
       link: 'https://www.tiktok.com/@sokoon.caf?_r=1&_t=ZS-9BH9P668Tpd',
       qrNote: 'امسح الكود لمتابعتنا على تيك توك',
-      qrImage: 'https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=https://www.tiktok.com/@sokoon.caf?_r=1&_t=ZS-9BH9P668Tpd',
+      generateQr: true,
     },
     {
       name: 'واتساب',
       icon: 'chat',
       desc: 'تواصل معنا واستفسر عن الحجوزات',
-      link: 'https://wa.me/',
-      qrNote: 'سيتم إضافة الكود قريبًا',
-      showQr: false,
+      link: whatsappLink,
+      qrNote: 'امسح الكود لفتح محادثة واتساب',
+      generateQr: true,
     },
     {
-      name: 'واي فاي סكون',
+      name: 'واي فاي سكون',
       icon: 'wifi',
       desc: 'اتصل بالشبكة بسرعة وسهولة',
       link: '#',
-      qrNote: 'الشبكة: Sokoon_Guest',
+      qrNote: 'امسح الكود للاتصال بشبكة WEB2BB87',
+      qrImage: wifiQr.src,
       extra: 'مجانًا لزوارنا',
-      showQr: false,
     },
   ]
 
-  for (const platform of platforms) {
-    if (platform.qrImage) platform.qrImage = await QRCode.toDataURL(platform.link, { width: 200, margin: 2 })
-  }
+  const cards = await Promise.all(platforms.map(async platform => ({
+    ...platform,
+    qrImage: platform.generateQr
+      ? await QRCode.toDataURL(platform.link, { width: 200, margin: platform.link === whatsappLink ? 4 : 2 })
+      : platform.qrImage,
+  })))
 
   return (
     <section className="py-[3.5rem] bg-[#ede7de]">
@@ -66,7 +71,7 @@ export default async function SocialQRSection() {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-[1rem]">
-          {platforms.map((p) => (
+          {cards.map((p) => (
             <div
               key={p.name}
               className="p-[1rem] rounded-[0.5rem] bg-[#FFFCF8] shadow-md flex flex-col items-center text-center"
@@ -78,15 +83,13 @@ export default async function SocialQRSection() {
                 {p.name}
               </h3>
               <p className="text-[13px] text-[#4e4541] mb-3 font-sans">{p.desc}</p>
-              {p.showQr !== false && (
-                <div className="w-36 h-36 p-3 bg-white rounded-xl shadow-inner flex flex-col items-center justify-center mb-3">
-                  {p.qrImage ? (
-                    <Image src={p.qrImage} alt={`رمز QR لصفحة ${p.name}`} width={144} height={144} unoptimized className="h-full w-full object-contain" />
-                  ) : (
-                    <span className="text-center text-sm text-[#4e4541]">رمز QR غير متاح بعد</span>
-                  )}
-                </div>
-              )}
+              <div className={`bg-white rounded-xl shadow-inner flex flex-col items-center justify-center mb-3 ${p.icon === 'wifi' ? 'aspect-square w-full max-w-52 overflow-hidden' : 'w-36 h-36 p-3'}`}>
+                {p.qrImage ? (
+                  <Image src={p.qrImage} alt={p.icon === 'wifi' ? 'رمز QR للاتصال بشبكة واي فاي سكون WEB2BB87' : `رمز QR لصفحة ${p.name}`} width={p.icon === 'wifi' ? 208 : 144} height={p.icon === 'wifi' ? 208 : 144} unoptimized className="h-full w-full object-contain" />
+                ) : (
+                  <span className="text-center text-sm text-[#4e4541]">رمز QR غير متاح بعد</span>
+                )}
+              </div>
               <span className="text-[10px] text-[#4e4541] mb-2 font-sans block">
                 {p.qrNote}
               </span>
@@ -97,11 +100,11 @@ export default async function SocialQRSection() {
               )}
               {p.link !== '#' ? <a
                 href={p.link}
-                target={p.link === 'https://wa.me/' ? '_blank' : undefined}
-                rel={p.link === 'https://wa.me/' ? 'noopener' : undefined}
+                target={p.link === whatsappLink ? '_blank' : undefined}
+                rel={p.link === whatsappLink ? 'noopener' : undefined}
                 className="text-sm text-[#805329] hover:underline font-semibold font-sans"
               >
-                {p.link === 'https://wa.me/' ? 'محادثة واتساب' : 'زيارة الصفحة'}
+                {p.link === whatsappLink ? 'محادثة واتساب' : 'زيارة الصفحة'}
               </a> : <span className="text-sm text-[#4e4541]">{p.icon === 'wifi' ? 'اطلب كلمة المرور من الفريق' : 'قريبًا'}</span>}
             </div>
           ))}

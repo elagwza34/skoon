@@ -11,6 +11,7 @@ import { Icon } from '@/components/ui/icon'
 import { Segmented } from '@/components/ui/segmented'
 import { formatNumber, formatRelative } from '@/lib/format'
 import type { InventoryBatchRow, InventoryMovement, InventoryRow } from '@/lib/staff-inventory'
+import { NewStockIngredient } from './new-stock-ingredient'
 
 type MovementKind = 'inbound' | 'outbound' | 'adjustment'
 
@@ -24,16 +25,20 @@ export function InventoryBoard({
   movements,
   batches,
   canManage,
+  createBranches = [],
 }: {
   items: InventoryRow[]
   movements: InventoryMovement[]
   batches: InventoryBatchRow[]
   canManage: boolean
+  createBranches?: { id: string; name: string }[]
 }) {
   const router = useRouter()
   const [, startTransition] = useTransition()
   const [query, setQuery] = useState('')
   const [lowOnly, setLowOnly] = useState(false)
+  const [branchFilter, setBranchFilter] = useState('')
+  const [creatingIngredient, setCreatingIngredient] = useState(false)
 
   // Movement form state (manager+)
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -49,11 +54,11 @@ export function InventoryBoard({
   const rows = useMemo(() => {
     const q = query.trim()
     return items.filter(
-      (i) => (!lowOnly || i.isLow) && (!q || i.name.includes(q)),
+      (i) => (!lowOnly || i.isLow) && (!q || i.name.includes(q)) && (!branchFilter || i.branchId === branchFilter),
     )
-  }, [items, lowOnly, query])
+  }, [items, lowOnly, query, branchFilter])
 
-  const lowCount = items.filter((i) => i.isLow).length
+  const lowCount = items.filter((i) => i.isLow && (!branchFilter || i.branchId === branchFilter)).length
 
   function openMovement(id: string) {
     setActiveId(id)
@@ -74,8 +79,8 @@ export function InventoryBoard({
   async function submitMovement() {
     if (!activeId || saving) return
     const qtyNum = Number(qty)
-    if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
-      setError('الكمية يجب أن تكون أكبر من صفر')
+    if (!qty.trim() || !Number.isFinite(qtyNum) || qtyNum < 0 || (kind !== 'adjustment' && qtyNum === 0)) {
+      setError('أدخل كمية صالحة للحركة.')
       return
     }
     setSaving(true)
@@ -103,7 +108,19 @@ export function InventoryBoard({
 
   return (
     <div className="flex flex-col gap-4">
+      {creatingIngredient && <NewStockIngredient branches={createBranches} onClose={() => setCreatingIngredient(false)} onCreated={() => {
+        setCreatingIngredient(false)
+        setSuccess('تم إضافة صنف المخزون. سجّل الاستلام لإضافة الكمية.')
+        startTransition(() => router.refresh())
+      }} />}
       <div className="flex flex-wrap items-center gap-3">
+        {createBranches.length > 0 && <Button onClick={() => setCreatingIngredient(true)}>إضافة صنف مخزون</Button>}
+        {createBranches.length > 1 && <label className="flex items-center gap-2 text-sm">الفرع
+          <select value={branchFilter} onChange={event => setBranchFilter(event.target.value)} className="min-h-11 rounded-md border border-border bg-card px-3">
+            <option value="">كل الفروع</option>
+            {createBranches.map(branch => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
+          </select>
+        </label>}
         <Input
           icon="search" value={query} onChange={(e) => setQuery(e.target.value)}
           placeholder="ابحث عن صنف…" aria-label="بحث المخزون" className="max-w-xs"
@@ -148,7 +165,7 @@ export function InventoryBoard({
                 {kind === 'adjustment' ? 'الكمية الفعلية بعد الجرد' : 'الكمية'} ({items.find((i) => i.id === activeId)?.unit ?? ''})
               </span>
               <Input
-                type="number" inputMode="decimal" step="0.01" min="0"
+                type="number" inputMode="decimal" step="0.001" min="0"
                 value={qty} onChange={(e) => setQty(e.target.value)}
                 placeholder="0.00" aria-label="الكمية"
               />
@@ -200,10 +217,12 @@ export function InventoryBoard({
                 <tbody>
                   {rows.map((i) => (
                     <tr key={i.id} className="border-b border-border/50 last:border-0 hover:bg-accent/40">
-                      <td className="px-2 py-2.5 font-medium text-foreground">{i.name}</td>
-                      <td className="px-2 py-2.5 text-muted-foreground">{formatNumber(Number(i.qty), 2)} {i.unit}</td>
-                      <td className="px-2 py-2.5 text-muted-foreground">{formatNumber(Number(i.reservedQty), 2)} {i.unit}</td>
-                      <td className="px-2 py-2.5 font-medium text-foreground">{formatNumber(Number(i.availableQty), 2)} {i.unit}</td>
+                      <td className="px-2 py-2.5 font-medium text-foreground">{i.name}
+                        {i.branchName && <span className="block text-xs text-muted-foreground">{i.branchName}</span>}
+                      </td>
+                      <td className="px-2 py-2.5 text-muted-foreground">{formatNumber(Number(i.qty), 3)} {i.unit}</td>
+                      <td className="px-2 py-2.5 text-muted-foreground">{formatNumber(Number(i.reservedQty), 3)} {i.unit}</td>
+                      <td className="px-2 py-2.5 font-medium text-foreground">{formatNumber(Number(i.availableQty), 3)} {i.unit}</td>
                       <td className="px-2 py-2.5 text-muted-foreground">{i.minQty != null ? `${formatNumber(Number(i.minQty), 2)} ${i.unit}` : '—'}</td>
                       <td className="px-2 py-2.5">
                         <Badge tone={i.isLow ? 'warning' : 'success'}>{i.isLow ? 'منخفض' : 'متوفر'}</Badge>
@@ -245,7 +264,7 @@ export function InventoryBoard({
                     <span className="text-xs text-muted-foreground">{m.type}{m.reason ? ` · ${m.reason}` : ''}</span>
                   </span>
                   <span className="flex shrink-0 flex-col items-end">
-                    <span className="font-medium">{formatNumber(Number(m.qty), 2)}</span>
+                    <span className="font-medium">{formatNumber(Number(m.qty), 3)}</span>
                     <span className="text-xs text-muted-foreground">{formatRelative(new Date(m.createdAt))}</span>
                   </span>
                 </li>

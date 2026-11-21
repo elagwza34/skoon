@@ -3,6 +3,8 @@
 import { Modal } from '@/components/ui/modal'
 
 import { useState, useTransition, useMemo, useEffect } from 'react'
+import { useRouter } from 'next/navigation'
+import { AssignInvoiceDebtModal, OwnerInvoiceDebtReport, type InvoiceDebtWorkspace } from './owner-invoice-debts'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -10,7 +12,7 @@ import { Input } from '@/components/ui/input'
 import { Icon } from '@/components/ui/icon'
 import { formatCurrency as formatMoney } from '@/lib/format'
 import type { InvoiceRow } from '@/lib/staff-invoices'
-import { invoiceBucket, invoiceView, resolveInvoiceRange, type InvoiceTab, type RangePreset } from '@/lib/owner-invoice-view'
+import { invoiceBucket, invoiceView, resolveInvoiceRange, type InvoiceDebtInfo, type InvoiceTab, type RangePreset } from '@/lib/owner-invoice-view'
 
 const money = (value: number | string) => formatMoney(Number(value))
 const dateTime = (value: string) => {
@@ -20,7 +22,12 @@ const dateTime = (value: string) => {
 }
 const key = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`
 
-export function OwnerInvoiceBoard({ invoices, session }: { invoices: InvoiceRow[]; session: { role: string; name: string; branchId: string | null } }) {
+export function OwnerInvoiceBoard({ invoices, session, debtWorkspace }: {
+  invoices: InvoiceRow[]
+  session: { role: string; name: string; branchId: string | null }
+  debtWorkspace?: InvoiceDebtWorkspace
+}) {
+  const router = useRouter()
   const [tab, setTab] = useState<InvoiceTab>('open')
   const [query, setQuery] = useState('')
   const [expandedId, setExpandedId] = useState<string | null>(null)
@@ -29,19 +36,28 @@ export function OwnerInvoiceBoard({ invoices, session }: { invoices: InvoiceRow[
   const [notice, setNotice] = useState<string | null>(null)
   const [pending, startTransition] = useTransition()
   const [localInvoices, setLocalInvoices] = useState<InvoiceRow[]>(invoices)
+  const [showDebts, setShowDebts] = useState(false)
+  const [assigning, setAssigning] = useState<InvoiceRow | null>(null)
+  const [localDebts, setLocalDebts] = useState(debtWorkspace?.debts)
+  const canAssignDebt = session.role === 'owner' && !!debtWorkspace
 
-  // All summaries, rows, and paid exports use invoice creation dates in Cairo.
+  // Summaries, rows, and paid exports use invoice creation time in Cairo.
   const [rangePreset, setRangePreset] = useState<RangePreset>('day')
   const [fromDate, setFromDate] = useState(() => resolveInvoiceRange('day', '', '').from)
   const [toDate, setToDate] = useState(() => resolveInvoiceRange('day', '', '').to)
+  const [fromTime, setFromTime] = useState('')
+  const [toTime, setToTime] = useState('')
 
   useEffect(() => { setLocalInvoices(invoices) }, [invoices])
-  const range = useMemo(() => resolveInvoiceRange(rangePreset, fromDate, toDate), [rangePreset, fromDate, toDate])
+  useEffect(() => { setLocalDebts(debtWorkspace?.debts) }, [debtWorkspace])
+  const range = useMemo(() => resolveInvoiceRange(rangePreset, fromDate, toDate, undefined, { fromTime, toTime }), [rangePreset, fromDate, toDate, fromTime, toTime])
   function selectRange(preset: RangePreset) {
     const next = resolveInvoiceRange(preset, fromDate, toDate)
     setRangePreset(preset)
     setFromDate(next.from)
     setToDate(next.to)
+    setFromTime('')
+    setToTime('')
   }
 
   const clearNotice = () => setTimeout(() => setNotice(null), 5000)
@@ -83,6 +99,8 @@ export function OwnerInvoiceBoard({ invoices, session }: { invoices: InvoiceRow[
     const params = new URLSearchParams({ format: 'csv' })
     if (range.from) params.set('from', range.from)
     if (range.to) params.set('to', range.to)
+    if (range.fromTime) params.set('fromTime', range.fromTime)
+    if (range.toTime) params.set('toTime', range.toTime)
     window.location.assign(`/api/staff/invoices?${params.toString()}`)
   }
 
@@ -100,33 +118,55 @@ export function OwnerInvoiceBoard({ invoices, session }: { invoices: InvoiceRow[
           <h2 className="text-lg font-bold">الفواتير</h2>
           <p className="text-sm text-muted-foreground">عرض الفواتير والفرع — للاطلاع من شاشة المالك.</p>
         </div>
-        <div className="flex items-center gap-2 overflow-x-auto scrollbar-hide pb-1">
+        <div className="flex flex-wrap items-center gap-2 pb-1">
           {tabs.map((t) => (
-            <Button key={t.value} size="sm" variant={tab === t.value ? 'secondary' : 'outline'} onClick={() => setTab(t.value)} className="shrink-0 whitespace-nowrap">
+            <Button key={t.value} size="sm" variant={!showDebts && tab === t.value ? 'secondary' : 'outline'} onClick={() => { setTab(t.value); setShowDebts(false) }} className="shrink-0 whitespace-nowrap">
               {t.label}
             </Button>
           ))}
+          {canAssignDebt && <Button size="sm" variant={showDebts ? 'secondary' : 'outline'} aria-pressed={showDebts} onClick={() => {
+            if (!showDebts) selectRange('all')
+            setShowDebts(true)
+            startTransition(() => router.refresh())
+          }}>تقرير المديونيات</Button>}
         </div>
       </div>
 
       <div className="mb-4 rounded-lg border border-border bg-muted/50 p-3 text-sm">
-        <p className="mb-2 font-medium">النطاق حسب تاريخ إنشاء الفاتورة — بتوقيت القاهرة</p>
+        <p className="mb-2 font-medium">النطاق حسب تاريخ ووقت إنشاء الفاتورة بتوقيت القاهرة</p>
         <div className="flex flex-wrap items-center gap-2">
           {(['day', 'week', 'month', 'all'] as RangePreset[]).map((preset) => (
             <Button key={preset} size="sm" variant={rangePreset === preset ? 'secondary' : 'outline'} aria-pressed={rangePreset === preset} onClick={() => selectRange(preset)}>
               {preset === 'day' ? 'اليوم' : preset === 'week' ? 'آخر ٧ أيام' : preset === 'month' ? 'الشهر الحالي' : 'كل التاريخ'}
             </Button>
           ))}
-          <label className="flex items-center gap-2">من
-            <Input type="date" aria-label="من تاريخ إنشاء الفاتورة" aria-invalid={!!range.error} aria-describedby={range.error ? 'invoice-range-error' : undefined} value={fromDate} onChange={(e) => { setFromDate(e.target.value); setRangePreset('custom') }} className="w-36" />
-          </label>
-          <label className="flex items-center gap-2">إلى
-            <Input type="date" aria-label="إلى تاريخ إنشاء الفاتورة" aria-invalid={!!range.error} aria-describedby={range.error ? 'invoice-range-error' : undefined} value={toDate} onChange={(e) => { setToDate(e.target.value); setRangePreset('custom') }} className="w-36" />
-          </label>
-          {tab === 'paid' && <Button size="sm" variant="outline" disabled={!!range.error} onClick={exportPaidToExcel}>تصدير إكسيل (مدفوعة)</Button>}
+          {!showDebts && tab === 'paid' && <Button size="sm" variant="outline" disabled={!!range.error} onClick={exportPaidToExcel}>تصدير إكسيل (مدفوعة)</Button>}
         </div>
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-2 gap-2">
+            <label className="grid min-w-0 gap-1">من تاريخ
+              <Input type="date" dir="ltr" aria-label="من تاريخ إنشاء الفاتورة" aria-invalid={!!range.error} aria-describedby={range.error ? 'invoice-range-error' : undefined} value={fromDate} onChange={(e) => { setFromDate(e.target.value); setRangePreset('custom') }} className="min-w-0" />
+            </label>
+            <label className="grid min-w-0 gap-1">من الساعة
+              <Input type="time" dir="ltr" step={60} disabled={!fromDate} aria-invalid={!!range.error} aria-describedby={range.error ? 'invoice-range-error' : 'invoice-time-hint'} value={fromTime} onChange={(e) => { setFromTime(e.target.value); setRangePreset('custom') }} className="min-w-0" />
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="grid min-w-0 gap-1">إلى تاريخ
+              <Input type="date" dir="ltr" aria-label="إلى تاريخ إنشاء الفاتورة" aria-invalid={!!range.error} aria-describedby={range.error ? 'invoice-range-error' : undefined} value={toDate} onChange={(e) => { setToDate(e.target.value); setRangePreset('custom') }} className="min-w-0" />
+            </label>
+            <label className="grid min-w-0 gap-1">إلى الساعة
+              <Input type="time" dir="ltr" step={60} disabled={!toDate} aria-invalid={!!range.error} aria-describedby={range.error ? 'invoice-range-error' : 'invoice-time-hint'} value={toTime} onChange={(e) => { setToTime(e.target.value); setRangePreset('custom') }} className="min-w-0" />
+            </label>
+          </div>
+        </div>
+        <p id="invoice-time-hint" className="mt-2 text-xs text-muted-foreground">الساعة اختيارية. سيبها فاضية لو عايز اليوم بالكامل.</p>
         {range.error && <p id="invoice-range-error" role="alert" className="mt-2 text-destructive">{range.error}</p>}
       </div>
+      {notice && <p role="status" className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">{notice}</p>}
+      {showDebts ? (
+        <OwnerInvoiceDebtReport invoices={localInvoices.map(invoice => ({ ...invoice, debt: localDebts?.[invoice.id] }))} range={range} />
+      ) : <>
       <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {([
           { value: 'paid', label: 'قيمة الفواتير المدفوعة' },
@@ -143,7 +183,6 @@ export function OwnerInvoiceBoard({ invoices, session }: { invoices: InvoiceRow[
       </div>
 
       <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="ابحث برقم الفاتورة أو المنشئ" className="mb-4" />
-      {notice && <p className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">{notice}</p>}
 
       {!rows.length ? (
         <EmptyState title="لا توجد فواتير" description="لا توجد سجلات مطابقة لهذا القسم." />
@@ -153,6 +192,7 @@ export function OwnerInvoiceBoard({ invoices, session }: { invoices: InvoiceRow[
             const isOpen = expandedId === invoice.id
             const remaining = Number(invoice.remaining)
             const isPaid = invoiceBucket(invoice) === 'paid'
+            const debt = localDebts?.[invoice.id]
             return (
               <div key={invoice.id} className="overflow-hidden rounded-xl border border-border bg-card transition-all">
                 <button
@@ -169,6 +209,7 @@ export function OwnerInvoiceBoard({ invoices, session }: { invoices: InvoiceRow[
                   <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                     <span>{invoice.creator ?? '—'} · {dateTime(invoice.createdAt)}</span>
                     <span>{invoice.table ? `طاولة ${invoice.table}` : 'تيك أواي'} · المتبقي {money(invoice.remaining)}</span>
+                    {debt && <span>مديونية على {debt.debtorName}</span>}
                     <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 border border-border/50">
                       <Icon name={invoice.isArchived ? 'trash' : invoice.status === 'cancelled' ? 'trash' : isPaid ? 'check' : 'clock'} size={12} />
                       {invoice.isArchived ? 'محذوفة' : invoice.status === 'cancelled' ? 'ملغاة' : isPaid ? 'مدفوعة' : 'مفتوحة'}
@@ -188,6 +229,9 @@ export function OwnerInvoiceBoard({ invoices, session }: { invoices: InvoiceRow[
                       <div><span className="text-[11px] text-muted-foreground block">الحالة</span><span className="text-foreground">{invoice.isArchived ? 'مؤرشفة' : invoice.status === 'cancelled' ? 'ملغاة' : isPaid ? 'مدفوعة' : 'مفتوحة'}</span></div>
                     </div>
                     <div className="mt-3 flex flex-wrap gap-2">
+                      {canAssignDebt && !debt && invoiceBucket(invoice) === 'open' && (
+                        <Button size="sm" variant="outline" onClick={() => setAssigning(invoice)}>تحميل كمديونية</Button>
+                      )}
                       {!isPaid && remaining <= 0 && invoice.status !== 'cancelled' && (
                         <Button size="sm" variant="outline" onClick={() => printInvoice(invoice)}>طباعة</Button>
                       )}
@@ -203,6 +247,16 @@ export function OwnerInvoiceBoard({ invoices, session }: { invoices: InvoiceRow[
             )}
           )}
         </div>
+      )}
+      </>}
+
+      {assigning && debtWorkspace && (
+        <AssignInvoiceDebtModal invoice={assigning} people={debtWorkspace.people} onClose={() => setAssigning(null)} onAssigned={debt => {
+          setLocalDebts(current => ({ ...current, [assigning.id]: debt }))
+          setAssigning(null)
+          setNotice_('تم تسجيل المديونية على الشخص المحدد.')
+          startTransition(() => router.refresh())
+        }} />
       )}
 
       {deleteModal.length > 0 && (

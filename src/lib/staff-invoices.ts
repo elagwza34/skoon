@@ -11,7 +11,7 @@ import { recalculateOpenOrderInvoice } from '@/lib/invoice-recalculation'
 import { modifierSnapshotLabels } from '@/lib/order-item-options'
 import { adjustOrderItem, OrderItemAdjustmentError } from '@/lib/staff-order-item-adjustment'
 import { lockAndReadShift } from '@/lib/financial-shift-lock'
-import { releaseOrderItemReservations, reserveOrderItemInventory, StockError } from '@/lib/staff-inventory-engine'
+import { reserveOrderItemInventory, selectedModifierIds, StockError } from '@/lib/staff-inventory-engine'
 import { validateModifierSelections, resolveModifierSelections } from '@/lib/staff-pos-write'
 import { notifyRole } from '@/lib/notifications'
 import { createHash } from 'node:crypto'
@@ -19,7 +19,7 @@ import { createHash } from 'node:crypto'
 export class InvoiceError extends Error { constructor(message: string, readonly status = 400) { super(message); this.name = 'InvoiceError' } }
 
 export type InvoiceRow = {
-  id: string; number: string; createdAt: string; branch: string; table: string; creator: string | null; cashier: string | null
+  id: string; number: string; createdAt: string; branch: string; branchId?: string; table: string; creator: string | null; cashier: string | null
   status: string; paymentStatus: string; orderType?: string; notes?: string | null; discountType?: 'percentage' | 'amount' | null; discountValue?: string; subtotal: string; itemDiscount?: string; discountEligibleBase?: string; discount: string; tax: string; total: string; paid: string; remaining: string
   cancelledAt: string | null; cancelReason: string | null; isArchived: boolean
   items: { id: string; productId: string; name: string; quantity: number; unitPrice: string; lineTotal: string; discountType: 'percentage' | 'amount' | null; discountValue: string; discountAmount: string; eligibleForInvoiceDiscount: boolean; variantId: string | null; variantLabel: string | null; notes?: string | null; details?: string[]; updatedAt: string; preparedQuantity?: number; servedQuantity?: number; optionsSnapshot?: unknown }[]
@@ -75,7 +75,7 @@ export async function getCashierInvoices(session: StaffSession, range: { from?: 
   const scope = session.role === ROLE.OWNER ? (range.branchId ? { branchId: range.branchId } : {}) : { branchId: BigInt(session.branchId as string) }
   const createdAt = range.from || range.to ? { ...(range.from ? { gte: range.from } : {}), ...(range.to ? { lte: range.to } : {}) } : undefined
   const orders = await prisma.order.findMany({ where: { ...scope, ...(range.orderId ? { id: range.orderId } : {}), ...(createdAt ? { createdAt } : {}) }, orderBy: { createdAt: 'desc' }, ...(range.orderId ? { take: 1 } : {}),
-      select: { id: true, orderNumber: true, createdAt: true, cancelledAt: true, cancelReason: true, status: true, paymentStatus: true, orderType: true, notes: true, discountType: true, discountValue: true, itemsSubtotal: true, itemDiscountAmount: true, discountEligibleBase: true, discountAmount: true, taxAmount: true, total: true,
+      select: { id: true, branchId: true, orderNumber: true, createdAt: true, cancelledAt: true, cancelReason: true, status: true, paymentStatus: true, orderType: true, notes: true, discountType: true, discountValue: true, itemsSubtotal: true, itemDiscountAmount: true, discountEligibleBase: true, discountAmount: true, taxAmount: true, total: true,
         branch: { select: { name: true } }, cafeTable: { select: { number: true } }, createdBy: { select: { name: true } },
         isArchived: true,
         items: { where: { isVoided: false }, orderBy: { id: 'asc' }, select: { id: true, productId: true, productVariantId: true, productName: true, quantity: true, unitPrice: true, lineTotal: true, discountType: true, discountValue: true, discountAmount: true, eligibleForInvoiceDiscount: true, notes: true, updatedAt: true, preparedQuantity: true, servedQuantity: true, optionsSnapshot: true, productVariantSnapshot: true, productVariant: { select: { values: { select: { value: { select: { label: true, attribute: { select: { sortOrder: true } } } } } } } } } },
@@ -84,7 +84,7 @@ export async function getCashierInvoices(session: StaffSession, range: { from?: 
   })
   return orders.map((o) => {
     const paid = o.payments.reduce((sum, p) => sum + Number(p.amount), 0)
-    return { id: o.id.toString(), number: o.orderNumber, createdAt: o.createdAt.toISOString(), branch: o.branch.name, table: o.orderType === 'takeaway' ? 'تيك أواي' : o.cafeTable.number, creator: o.createdBy?.name ?? null, cashier: o.payments.length > 0 ? o.payments[o.payments.length - 1]?.paidBy?.name ?? null : null, orderType: o.orderType, notes: o.notes, discountType: o.discountType === 'percentage' || o.discountType === 'amount' ? o.discountType : null, discountValue: Number(o.discountValue).toFixed(2),
+    return { id: o.id.toString(), number: o.orderNumber, createdAt: o.createdAt.toISOString(), branch: o.branch.name, branchId: o.branchId?.toString(), table: o.orderType === 'takeaway' ? 'تيك أواي' : o.cafeTable.number, creator: o.createdBy?.name ?? null, cashier: o.payments.length > 0 ? o.payments[o.payments.length - 1]?.paidBy?.name ?? null : null, orderType: o.orderType, notes: o.notes, discountType: o.discountType === 'percentage' || o.discountType === 'amount' ? o.discountType : null, discountValue: Number(o.discountValue).toFixed(2),
       status: o.status, paymentStatus: isInvoiceSettled(Number(o.total), paid) ? 'paid' : o.paymentStatus, subtotal: Number(o.itemsSubtotal).toFixed(2), itemDiscount: Number(o.itemDiscountAmount).toFixed(2), discountEligibleBase: Number(o.discountEligibleBase).toFixed(2), discount: Number(o.discountAmount).toFixed(2), tax: Number(o.taxAmount).toFixed(2),     total: Number(o.total).toFixed(2), paid: paid.toFixed(2), remaining: Math.max(0, Number(o.total) - paid).toFixed(2), cancelledAt: o.cancelledAt?.toISOString() ?? null, cancelReason: o.cancelReason ?? null, isArchived: o.isArchived,
       items: o.items.map((i) => {
         const relationLabels = orderedVariantLabels(i.productVariant?.values.map((entry) => entry.value) ?? [])
@@ -147,7 +147,7 @@ export async function editOpenInvoice(session: StaffSession, orderIdRaw: string,
   if (!order || !staffCanAccessBranch(session, order.branchId)) throw new InvoiceError('Invoice not found', 404)
   if (requiresOperationalShift(session.role) && !await getOpenShift(session.id, order.branchId)) throw new InvoiceError('An open shift is required', 409)
   return prisma.$transaction(async (tx) => {
-    const orderRows = await tx.$queryRaw<{ total: unknown; status: string; discount_type: string | null; discount_value: unknown; tax_rate: unknown }[]>`SELECT total, status, discount_type, discount_value, tax_rate FROM orders WHERE id = ${orderId} FOR UPDATE`
+    const orderRows = await tx.$queryRaw<{ total: unknown; status: string; discount_type: string | null; discount_value: unknown; tax_rate: unknown; sent_to_kitchen_at: Date | null }[]>`SELECT total, status, discount_type, discount_value, tax_rate, sent_to_kitchen_at FROM orders WHERE id = ${orderId} FOR UPDATE`
     const locked = orderRows[0]
     if (!locked || locked.status === 'cancelled') throw new InvoiceError('Invoice is not editable', 409)
     const existingPaid = await tx.payment.aggregate({ where: { orderId, status: 'completed' }, _sum: { amount: true } })
@@ -195,10 +195,14 @@ export async function editOpenInvoice(session: StaffSession, orderIdRaw: string,
         if (!variant) throw new InvoiceError('Product variant is unavailable', 422)
         productVariantId = variant.id.toString()
         const created = await tx.orderItem.create({ data: { orderId, productId: product.id, productVariantId: BigInt(productVariantId), productVariantSnapshot: createOrderItemVariantSnapshot(variant.combinationKey, variant.values.map((entry: any) => entry.value)), productName: product.name, unitPrice: centsText(pricedUnit(variant.price)), quantity: parsed.data.quantity, lineTotal: centsText(pricedUnit(variant.price) * BigInt(parsed.data.quantity)), optionsSnapshot, options: optionRows } })
-        try { await reserveOrderItemInventory(tx, orderId, created.id) } catch (error) { if (error instanceof StockError) throw new InvoiceError(error.message, error.status); throw error }
+        if (locked.sent_to_kitchen_at) {
+          try { await reserveOrderItemInventory(tx, orderId, created.id) } catch (error) { if (error instanceof StockError) throw new InvoiceError(error.message, error.status); throw error }
+        }
       } else {
         const created = await tx.orderItem.create({ data: { orderId, productId: product.id, productName: product.name, unitPrice: centsText(pricedUnit(product.price)), quantity: parsed.data.quantity, lineTotal: centsText(pricedUnit(product.price) * BigInt(parsed.data.quantity)), optionsSnapshot, options: optionRows } })
-        try { await reserveOrderItemInventory(tx, orderId, created.id) } catch (error) { if (error instanceof StockError) throw new InvoiceError(error.message, error.status); throw error }
+        if (locked.sent_to_kitchen_at) {
+          try { await reserveOrderItemInventory(tx, orderId, created.id) } catch (error) { if (error instanceof StockError) throw new InvoiceError(error.message, error.status); throw error }
+        }
       }
     } else if (parsed.data.action === 'item_config') {
       const d = parsed.data
@@ -242,9 +246,18 @@ export async function editOpenInvoice(session: StaffSession, orderIdRaw: string,
       if (unitCents < 0n) throw new InvoiceError('سعر الصنف غير صالح', 422)
       const unitPrice = centsText(unitCents)
       const variantChanged = (item.productVariantId?.toString() ?? null) !== (variantId?.toString() ?? null)
-      if (variantChanged) { try { await releaseOrderItemReservations(tx, orderId, item.id); await reserveOrderItemInventory(tx, orderId, item.id) } catch (error) { if (error instanceof StockError) throw new InvoiceError(error.message, error.status); throw error } }
+      const beforeOptions = selectedModifierIds(item.optionsSnapshot).sort().join(',')
+      const afterOptions = selectedModifierIds(optionsSnapshot).sort().join(',')
+      const needsReservation = !!locked.sent_to_kitchen_at && (variantChanged || beforeOptions !== afterOptions)
+      if (needsReservation && await tx.inventoryReservation.count({ where: { orderItemId: item.id } })) {
+        throw new InvoiceError('الصنف له حجز مخزون. استخدم استبدال الصنف عشان يتحرر الحجز القديم قبل إضافة التكوين الجديد.', 409)
+      }
       await tx.orderItemOption.deleteMany({ where: { orderItemId: item.id } })
       await tx.orderItem.update({ where: { id: item.id }, data: { productVariantId: variantId, productVariantSnapshot, unitPrice, lineTotal: centsText(unitCents * BigInt(item.quantity)), optionsSnapshot, ...(optionRows.length ? { options: { create: optionRows } } : {}) } })
+      if (needsReservation) {
+        try { await reserveOrderItemInventory(tx, orderId, item.id) }
+        catch (error) { if (error instanceof StockError) throw new InvoiceError(error.message, error.status); throw error }
+      }
       if (locked.status === 'ready') { await tx.order.update({ where: { id: orderId }, data: { status: 'preparing', readyAt: null } }); await tx.orderStatusHistory.create({ data: { orderId, fromStatus: 'ready', toStatus: 'preparing', changedById: session.id, note: 'تعديل متغير/إضافات صنف في طلب جاهز — عاد الطلب لقيد التحضير' } }) }
       await tx.auditLog.create({ data: { userId: session.id, branchId: order.branchId, action: 'order.item_config_adjusted', entityType: 'order_item', entityId: item.id, oldValues: { variantId: item.productVariantId?.toString() ?? null }, newValues: { variantId: variantId?.toString() ?? null, unitPrice, reason: d.reason } } })
       await tx.financialOperation.create({ data: { branchId: order.branchId, actorId: session.id, operationType, idempotencyKey: d.idempotencyKey, fingerprint, result: { orderId: orderIdRaw, orderItemId: d.orderItemId, action: 'item_config' } } })

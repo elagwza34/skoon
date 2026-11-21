@@ -62,6 +62,24 @@ import {
   openShiftSchema,
 } from '../src/lib/staff-shifts'
 import { floatMovementSchema } from '../src/lib/staff-float'
+import { canManageProductRecipe, productRecipeInput } from '../src/lib/product-recipe-input'
+
+test('recipe management is restricted to owners and inventory-authorized managers', () => {
+  assert.equal(canManageProductRecipe('owner', []), true)
+  assert.equal(canManageProductRecipe('manager', ['inventory.manage']), true)
+  assert.equal(canManageProductRecipe('manager', ['inventory.view']), false)
+  assert.equal(canManageProductRecipe('kitchen', ['inventory.manage']), false)
+})
+
+test('recipe validation rejects duplicate ingredients and unrepresentable quantities', () => {
+  const item = { inventoryItemId: '1', quantity: '18.25', wastePercent: '0' }
+  const payload = { mode: 'recipe', yieldQuantity: '1', ingredients: [item] }
+  assert.equal(productRecipeInput.safeParse(payload).success, true)
+  assert.equal(productRecipeInput.safeParse({ ...payload, ingredients: [item, item] }).success, false)
+  assert.equal(productRecipeInput.safeParse({ ...payload, ingredients: [{ ...item, quantity: '0.001' }] }).success, true)
+  assert.equal(productRecipeInput.safeParse({ ...payload, ingredients: [{ ...item, quantity: '0.0001' }] }).success, false)
+  assert.equal(productRecipeInput.safeParse({ mode: 'variant', variantId: '3', ingredients: [] }).success, true)
+})
 import { financialShiftLockName } from '../src/lib/financial-shift-lock'
 import { assertRefundAmount, assertRefundReservation, refundAffectsTill, remainingRefundableCents, remainingReservableRefundCents } from '../src/lib/refund-accounting'
 import { editOpenInvoice, editSchema, isInvoiceSettled, recalculateInvoiceTotals, resolveVariantLabels, splitInvoices, type InvoiceRow } from '../src/lib/staff-invoices'

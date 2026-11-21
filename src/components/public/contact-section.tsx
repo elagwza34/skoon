@@ -1,7 +1,7 @@
 import Image from 'next/image'
 
 import { PublicIcon } from '@/components/public/public-icon'
-import { CONTACT_PIN_IMG } from './contact-data'
+import { CONTACT_PIN_IMG, whatsappLink } from './contact-data'
 
 export default function ContactSection() {
   return (
@@ -69,7 +69,7 @@ export default function ContactSection() {
 
             <div className="flex flex-wrap items-center gap-[0.75rem] mt-[3rem] pt-[0.75rem]">
               <a
-                href="https://wa.me/"
+                href={whatsappLink}
                 target="_blank"
                 rel="noopener"
                 className="flex-1 min-w-[160px] py-3.5 px-6 rounded-full bg-[#241B17] text-[#FFFCF8] text-sm font-semibold hover:bg-[#B98757] hover:text-[#241B17] transition-all duration-300 shadow-md text-center flex items-center justify-center gap-2 font-sans"

@@ -5,6 +5,7 @@ import { canManageProducts } from '@/lib/staff-catalog-write'
 import { ProductsBoard } from '@/components/products/products-board'
 import { OwnerProductsTabs } from '@/components/products/owner-products-tabs'
 import { prisma } from '@/lib/prisma'
+import { canManageProductRecipe } from '@/lib/product-recipe-input'
 
 export const dynamic = 'force-dynamic'
 
@@ -32,6 +33,7 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
       initialQuery={initialQuery}
       selectedProductId={selected}
       canEdit={canEdit}
+      canManageRecipe={canManageProductRecipe(session.role, session.permissions)}
       canToggle={canEdit}
       canCreateCategories={canEdit}
       canManageCategories={session.role === ROLE.OWNER || session.role === ROLE.MANAGER}

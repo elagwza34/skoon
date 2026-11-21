@@ -9,7 +9,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright-core')
 const output = path.resolve('docs/audits/owner-views-2026-11-16')
 fs.mkdirSync(output, { recursive: true })
 
-const baseInvoice = { id: '1', number: 'OPEN-SERVED', createdAt: '2026-11-16T08:00:00Z', branch: 'فرع تجريبي', table: '3', creator: 'موظف تجريبي', cashier: null, status: 'served', paymentStatus: 'unpaid', orderType: 'dine_in', notes: 'ملاحظة الطلب للعرض فقط', subtotal: '100.10', discount: '0.00', tax: '0.00', total: '100.10', paid: '69.80', remaining: '30.30', cancelledAt: null, cancelReason: null, isArchived: false, items: [{ id: 'item-1', productId: '1', name: 'قهوة تجريبية', quantity: 2, unitPrice: '50.05', lineTotal: '100.10', discountType: null, discountValue: '0', discountAmount: '0', eligibleForInvoiceDiscount: true, variantId: null, variantLabel: 'كبير', updatedAt: '2026-11-16T08:00:00Z', notes: 'بدون سكر', details: ['إضافة حليب'] }], payments: [] }
+const baseInvoice = { id: '1', number: 'OPEN-SERVED', createdAt: '2026-11-16T08:00:00Z', branch: 'فرع تجريبي', branchId: '1', table: '3', creator: 'موظف تجريبي', cashier: null, status: 'served', paymentStatus: 'unpaid', orderType: 'dine_in', notes: 'ملاحظة الطلب للعرض فقط', subtotal: '100.10', discount: '0.00', tax: '0.00', total: '100.10', paid: '69.80', remaining: '30.30', cancelledAt: null, cancelReason: null, isArchived: false, items: [{ id: 'item-1', productId: '1', name: 'قهوة تجريبية', quantity: 2, unitPrice: '50.05', lineTotal: '100.10', discountType: null, discountValue: '0', discountAmount: '0', eligibleForInvoiceDiscount: true, variantId: null, variantLabel: 'كبير', updatedAt: '2026-11-16T08:00:00Z', notes: 'بدون سكر', details: ['إضافة حليب'] }], payments: [] }
+const debtor = { id: '11111111-1111-4111-8111-111111111111', name: 'مسؤول الفاتورة', branchId: '1', branch: baseInvoice.branch, isOwner: false }
 const fixtures = [
   baseInvoice,
   { ...baseInvoice, id: '2', number: 'OPEN-PARTIAL', status: 'preparing', total: '100.00', paid: '80.00', remaining: '20.00' },
@@ -30,7 +31,8 @@ async function main() {
     import {OwnerOpenOrdersBoard} from './src/components/owner/owner-open-orders-board';
     import {OwnerInvoiceBoard} from './src/components/owner/owner-invoice-board';
     const invoices=${JSON.stringify(fixtures)}; const root=createRoot(document.getElementById('root'));
-    window.renderBoard=(board,rows=invoices)=>root.render(<React.Fragment key={board}><main className="mx-auto max-w-7xl p-3"><div data-testid="board">{board==='orders'?<OwnerOpenOrdersBoard invoices={rows}/>:<OwnerInvoiceBoard invoices={rows} session={{role:'owner',name:'Owner',branchId:null}}/>}</div></main></React.Fragment>);
+    const debtWorkspace={people:[${JSON.stringify(debtor)}],debts:{}};
+    window.renderBoard=(board,rows=invoices)=>root.render(<React.Fragment key={board}><main className="mx-auto max-w-7xl p-3"><div data-testid="board">{board==='orders'?<OwnerOpenOrdersBoard invoices={rows}/>:<OwnerInvoiceBoard invoices={rows} debtWorkspace={board==='debts'?debtWorkspace:undefined} session={{role:'owner',name:'Owner',branchId:null}}/>}</div></main></React.Fragment>);
     window.refreshInvoices=()=>window.renderBoard('invoices',invoices.filter(invoice=>invoice.id!=='3'));
   ` }, bundle: true, write: false, jsx: 'automatic', define: { 'process.env.NODE_ENV': '"development"' }, plugins: [{ name: 'next-adapter', setup(builder) { builder.onResolve({ filter: /^next\/navigation$/ }, args => ({ path: args.path, namespace: 'fixture' })); builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export const useRouter=()=>({refresh(){},push(){}})', loader: 'js' })) } }] })
   const html = `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css.css}</style><body><div id="root"></div><script>${bundle.outputFiles[0].text}</script></body></html>`
@@ -41,9 +43,14 @@ async function main() {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
   await page.clock.install({ time: new Date('2026-11-16T10:00:00Z') })
   const checks = [], failures = [], errors = [], requests = [], exports = []
+  let assignedDebt
   page.on('pageerror', error => errors.push(error.message))
   await page.route('**/*', route => {
     const request = route.request()
+    if (request.method() === 'POST' && request.url() === `${origin}/api/staff/invoices/1/debt`) {
+      assignedDebt = request.postDataJSON()
+      return route.fulfill({ json: { debt: { debtorId: debtor.id, debtorName: debtor.name, amount: '30.30', paidAtAssignment: '69.80', assignedAt: '2026-11-16T10:00:00Z', reason: assignedDebt.reason } } })
+    }
     if (request.url().includes('/api/staff/invoices?')) { exports.push(request.url()); return route.abort() }
     if (!request.url().startsWith(origin)) { requests.push(request.url()); return route.abort() }
     if (request.url().includes('/api/')) { requests.push(`${request.method()} ${request.url()}`); return route.abort() }
@@ -54,7 +61,7 @@ async function main() {
   const card = label => page.getByText(label, { exact: true }).locator('..')
   async function paidTab() { await page.getByRole('button', { name: 'مدفوعة', exact: true }).click() }
   async function expectAmount(label, amount) { assert.match(await card(label).innerText(), new RegExp(amount.replace('.', '\\.'))) }
-  async function verifyExport(from, to) {
+  async function verifyExport(from, to, fromTime = null, toTime = null) {
     const previous = exports.length
     await page.getByRole('button', { name: 'تصدير إكسيل (مدفوعة)', exact: true }).click()
     await page.waitForFunction(() => true)
@@ -62,6 +69,7 @@ async function main() {
     assert.equal(exports.length, previous + 1)
     const params = new URL(exports.at(-1)).searchParams
     assert.equal(params.get('from'), from); assert.equal(params.get('to'), to)
+    assert.equal(params.get('fromTime'), fromTime); assert.equal(params.get('toTime'), toTime)
   }
   try {
     await check('open orders include served and partial unpaid; exclude paid cancelled archived', async () => {
@@ -123,6 +131,20 @@ async function main() {
       assert.equal(await page.getByText('PAID-WEEK', { exact: true }).count(), 1); assert.equal(await page.getByText('PAID-TODAY', { exact: true }).count(), 0)
       await verifyExport('2026-11-12', '2026-11-12')
     })
+    await check('Cairo times filter totals and rows and are passed to CSV', async () => {
+      await fixture('invoices'); await paidTab()
+      await page.getByLabel('من الساعة').fill('09:30')
+      await page.getByLabel('إلى الساعة').fill('10:00')
+      await expectAmount('قيمة الفواتير المدفوعة', '100.10')
+      assert.equal(await page.getByText('PAID-TODAY', { exact: true }).count(), 1)
+      await page.getByLabel('إلى الساعة').fill('09:59')
+      await expectAmount('قيمة الفواتير المدفوعة', '0.00')
+      assert.equal(await page.getByText('PAID-TODAY', { exact: true }).count(), 0)
+      await page.getByLabel('إلى الساعة').fill('09:00')
+      assert.ok(await page.getByRole('alert').isVisible())
+      await page.getByLabel('إلى الساعة').fill('10:00')
+      await verifyExport('2026-11-16', '2026-11-16', '09:30', '10:00')
+    })
     await check('reversed and missing date ranges show error and block rows and CSV', async () => {
       await fixture('invoices'); await paidTab()
       await page.getByLabel('من تاريخ إنشاء الفاتورة').fill('2026-11-17')
@@ -144,6 +166,23 @@ async function main() {
       await expectAmount('قيمة الفواتير المدفوعة', '0.00')
       assert.equal(await page.getByText('PAID-TODAY', { exact: true }).count(), 0)
       assert.equal(await page.getByLabel('من تاريخ إنشاء الفاتورة').inputValue(), '2026-11-16')
+    })
+    await check('owner assigns the unpaid balance and opens the per-person debt report', async () => {
+      await page.setViewportSize({ width: 375, height: 900 })
+      await fixture('debts')
+      await page.getByText('OPEN-SERVED', { exact: true }).click()
+      await page.getByRole('button', { name: 'تحميل كمديونية' }).click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByLabel('الموظف أو المالك').selectOption(debtor.id)
+      await dialog.getByLabel('سبب التحميل').fill('سبب تجريبي')
+      await dialog.getByRole('button', { name: 'تأكيد التحميل' }).click()
+      await dialog.waitFor({ state: 'hidden' })
+      assert.deepEqual(assignedDebt, { debtorId: debtor.id, reason: 'سبب تجريبي', expectedAmount: '30.30' })
+      await page.getByRole('button', { name: 'تقرير المديونيات' }).click()
+      await page.getByText(debtor.name, { exact: true }).click()
+      assert.ok(await page.getByText('OPEN-SERVED', { exact: true }).isVisible())
+      assert.match(await page.getByRole('region', { name: 'مديونيات الفواتير' }).innerText(), /30\.30/)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
     })
     await check('no runtime errors or unexpected external/API requests', async () => { assert.deepEqual(errors, []); assert.deepEqual(requests, []) })
   } finally {

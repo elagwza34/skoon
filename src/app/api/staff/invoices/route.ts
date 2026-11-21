@@ -1,5 +1,5 @@
 import { financialDayBoundary } from '@/lib/financial-calendar'
-import { resolveInvoiceRange } from '@/lib/owner-invoice-view'
+import { invoiceMatchesRange, resolveInvoiceRange } from '@/lib/owner-invoice-view'
 import { NextResponse } from 'next/server'
 import { getStaffSession } from '@/lib/session'
 import { getCashierInvoices } from '@/lib/staff-invoices'
@@ -38,19 +38,27 @@ export async function GET(request: Request) {
   if (session.role === 'waiter') return NextResponse.json({ error: 'غير مصرح — الوصول للفواتير للكاشير فقط', status: 403 }, { status: 403 })
   const search = new URL(request.url).searchParams
   if (search.get('format') !== 'csv') return NextResponse.json({ error: 'تنسيق غير مدعوم', status: 400 }, { status: 400 })
+  const fromDate = search.get('from')
+  const toDate = search.get('to')
+  const fromTime = search.get('fromTime') ?? ''
+  const toTime = search.get('toTime') ?? ''
+  const range = (fromDate && toDate) || fromTime || toTime
+    ? resolveInvoiceRange('custom', fromDate ?? '', toDate ?? '', undefined, { fromTime, toTime })
+    : null
+  if (range?.error) return NextResponse.json({ error: range.error, status: 400 }, { status: 400 })
   let from: Date | undefined
   let to: Date | undefined
   try {
-    from = parseDate(search.get('from'))
-    to = parseDate(search.get('to'), true)
+    from = parseDate(fromDate)
+    to = parseDate(toDate, true)
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : 'نطاق تاريخ غير صحيح', status: 400 }, { status: 400 })
   }
   if (from && to && from > to) return NextResponse.json({ error: 'تاريخ البدء لا يمكن أن يكون بعد تاريخ الانتهاء', status: 400 }, { status: 400 })
-  if (from && to) { const range = resolveInvoiceRange('custom', search.get('from')!, search.get('to')!); if (range.error) return NextResponse.json({ error: range.error }, { status: 400 }) }
 
   const invoices = await getCashierInvoices(session, { from, to })
-  const rows = invoices.filter((invoice) => invoice.status !== 'cancelled' && !invoice.isArchived && Number(invoice.remaining) <= 0)
+  const rows = invoices.filter((invoice) => invoice.status !== 'cancelled' && !invoice.isArchived && Number(invoice.remaining) <= 0
+    && (!range || invoiceMatchesRange(invoice.createdAt, range)))
 
   const headers = [
     'رقم الفاتورة',

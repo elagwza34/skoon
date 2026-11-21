@@ -9,6 +9,8 @@ import type { StaffSession } from '@/lib/session'
 export interface InventoryRow {
   id: string
   name: string
+  branchId?: string
+  branchName?: string
   unit: string
   qty: string
   reservedQty: string
@@ -39,8 +41,7 @@ export async function getStaffInventory(session: StaffSession): Promise<{ items:
     prisma.inventoryItem.findMany({
       where: { ...branchScope, deletedAt: null },
       orderBy: { name: 'asc' },
-      take: 200,
-      select: { id: true, name: true, unit: true, currentStock: true, minStock: true },
+      select: { id: true, name: true, unit: true, currentStock: true, minStock: true, branchId: true, branch: { select: { name: true } } },
     }),
     prisma.inventoryTransaction.findMany({
       where: { ...branchScope },
@@ -54,12 +55,14 @@ export async function getStaffInventory(session: StaffSession): Promise<{ items:
     prisma.inventoryReservation.groupBy({
       by: ['inventoryItemId'],
       where: { ...branchScope, status: 'active' },
-      _sum: { quantity: true },
+      _sum: { quantity: true, consumedQuantity: true, releasedQuantity: true },
     }),
     prisma.inventoryBatch.findMany({ where: { ...branchScope, remainingQuantity: { gt: 0 } }, orderBy: [{ expiresAt: 'asc' }, { receivedAt: 'asc' }], take: 200, select: { id: true, remainingQuantity: true, remainingCostQuantity: true, unitCost: true, expiresAt: true, receivedAt: true, supplierReference: true, inventoryItem: { select: { name: true } } } }),
   ])
 
-  const reservedByItem = new Map(reservations.map((r) => [r.inventoryItemId.toString(), Number(r._sum.quantity ?? 0)]))
+  const reservedByItem = new Map(reservations.map((r) => [r.inventoryItemId.toString(),
+    Number(r._sum.quantity ?? 0) - Number(r._sum.consumedQuantity ?? 0) - Number(r._sum.releasedQuantity ?? 0),
+  ]))
 
   return {
     items: items.map((i) => {
@@ -68,7 +71,7 @@ export async function getStaffInventory(session: StaffSession): Promise<{ items:
       const reserved = reservedByItem.get(i.id.toString()) ?? 0
       const available = qty - reserved
       return {
-        id: i.id.toString(), name: i.name, unit: i.unit,
+        id: i.id.toString(), name: i.name, unit: i.unit, branchId: i.branchId.toString(), branchName: i.branch.name,
         qty: i.currentStock.toString(), reservedQty: reserved.toFixed(3), availableQty: available.toFixed(3), minQty: i.minStock.toString(),
         isLow: available <= min,
       }

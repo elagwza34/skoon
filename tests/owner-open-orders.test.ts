@@ -8,7 +8,7 @@ import { selectOwnerOpenOrders } from '../src/lib/owner-open-orders'
 import type { InvoiceRow } from '../src/lib/staff-invoices'
 import { NextResponse } from 'next/server'
 import { financialDayBoundary } from '../src/lib/financial-calendar'
-import { resolveInvoiceRange } from '../src/lib/owner-invoice-view'
+import { invoiceMatchesRange, resolveInvoiceRange } from '../src/lib/owner-invoice-view'
 
 const invoice = (overrides: Partial<InvoiceRow> = {}): InvoiceRow => ({
   id: '1', number: 'OPEN-1', createdAt: '2026-11-16T10:00:00Z', branch: 'Branch', table: '1', creator: 'Waiter', cashier: null,
@@ -68,9 +68,16 @@ test('paid invoice CSV excludes archived invoices and uses Cairo creation-date b
   const require = (name: string) => {
     if (name === 'next/server') return { NextResponse }
     if (name === '@/lib/financial-calendar') return { financialDayBoundary }
-    if (name === '@/lib/owner-invoice-view') return { resolveInvoiceRange }
+    if (name === '@/lib/owner-invoice-view') return { invoiceMatchesRange, resolveInvoiceRange }
     if (name === '@/lib/session') return { getStaffSession: async () => ({ role: 'owner', branchId: null }) }
-    if (name === '@/lib/staff-invoices') return { getCashierInvoices: async (_session: unknown, range: unknown) => { bounds = range; return [invoice({ number: 'CURRENT-PAID', remaining: '0.00', paid: '100.00' }), invoice({ number: 'ARCHIVED-PAID', remaining: '0.00', isArchived: true })] } }
+    if (name === '@/lib/staff-invoices') return { getCashierInvoices: async (_session: unknown, range: unknown) => {
+      bounds = range
+      return [
+        invoice({ number: 'CURRENT-PAID', remaining: '0.00', paid: '100.00' }),
+        invoice({ number: 'ARCHIVED-PAID', remaining: '0.00', isArchived: true }),
+        invoice({ number: 'LATER-PAID', createdAt: '2026-11-16T10:15:00Z', remaining: '0.00' }),
+      ]
+    } }
     throw new Error(`Unexpected import: ${name}`)
   }
   new Function('require', 'exports', 'module', compiled)(require, exports, { exports })
@@ -81,4 +88,12 @@ test('paid invoice CSV excludes archived invoices and uses Cairo creation-date b
   assert.equal(csv.includes('ARCHIVED-PAID'), false)
   assert.equal(bounds.from.toISOString(), '2026-11-15T22:00:00.000Z')
   assert.equal(bounds.to.toISOString(), '2026-11-16T21:59:59.999Z')
+  assert.ok(csv.includes('LATER-PAID'))
+  const timed = await exports.GET(new Request('http://localhost/api/staff/invoices?format=csv&from=2026-11-16&to=2026-11-16&fromTime=12:00&toTime=12:14'))
+  assert.equal(timed.status, 200)
+  const timedCsv = await timed.text()
+  assert.ok(timedCsv.includes('CURRENT-PAID'))
+  assert.ok(!timedCsv.includes('LATER-PAID'))
+  const invalid = await exports.GET(new Request('http://localhost/api/staff/invoices?format=csv&from=2026-11-16&to=2026-11-16&fromTime=16:00&toTime=12:00'))
+  assert.equal(invalid.status, 400)
 })

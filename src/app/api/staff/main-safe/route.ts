@@ -22,7 +22,8 @@ export async function GET(req: Request) {
   if (!session) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
 
   try {
-    const summary = await getMainSafeSummary(session)
+    const branchId = new URL(req.url).searchParams.get('branchId') ?? undefined
+    const summary = await getMainSafeSummary(session, branchId)
     return NextResponse.json(summary, { status: 200 })
   } catch (e) {
     if (e instanceof FloatError) return NextResponse.json({ error: e.message }, { status: e.status })
@@ -36,43 +37,31 @@ export async function POST(req: Request) {
 
   let body: { action?: string } & Record<string, unknown>
   try {
-    body = await req.json()
+    const input: unknown = await req.json()
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return NextResponse.json({ error: 'بيانات العملية غير صالحة' }, { status: 400 })
+    }
+    body = input as typeof body
   } catch {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 })
   }
 
   try {
-    if (body.action === 'deposit') {
-      const amount = typeof body.amount === 'number' ? body.amount : Number(body.amount)
-      const reason = typeof body.reason === 'string' ? body.reason : ''
-      if (!Number.isFinite(amount) || amount <= 0 || !reason.trim()) {
-        return NextResponse.json({ error: 'المبلغ والسبب مطلوبان' }, { status: 400 })
-      }
-      const result = await depositToMainSafe(session, amount, reason, req.headers.get('idempotency-key') ?? (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined))
-      return NextResponse.json(result, { status: 200 })
-    }
+    const operation = body.action === 'deposit' ? depositToMainSafe
+      : body.action === 'withdraw' ? withdrawFromMainSafe
+      : body.action === 'transfer_to_fixed_float' ? transferMainSafeToFixedFloat
+      : null
+    if (!operation) return NextResponse.json({ error: 'إجراء غير معروف' }, { status: 400 })
 
-    if (body.action === 'withdraw') {
-      const amount = typeof body.amount === 'number' ? body.amount : Number(body.amount)
-      const reason = typeof body.reason === 'string' ? body.reason : ''
-      if (!Number.isFinite(amount) || amount <= 0 || !reason.trim()) {
-        return NextResponse.json({ error: 'المبلغ والسبب مطلوبان' }, { status: 400 })
-      }
-      const result = await withdrawFromMainSafe(session, amount, reason, req.headers.get('idempotency-key') ?? (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined))
-      return NextResponse.json(result, { status: 200 })
+    const amount = typeof body.amount === 'number' ? body.amount
+      : typeof body.amount === 'string' && /^\d{1,8}(?:\.\d{1,2})?$/.test(body.amount.trim()) ? Number(body.amount)
+      : NaN
+    const reason = typeof body.reason === 'string' ? body.reason : ''
+    if (body.branchId !== undefined && typeof body.branchId !== 'string') {
+      return NextResponse.json({ error: 'اختر فرعًا صالحًا' }, { status: 400 })
     }
-
-    if (body.action === 'transfer_to_fixed_float') {
-      const amount = typeof body.amount === 'number' ? body.amount : Number(body.amount)
-      const reason = typeof body.reason === 'string' ? body.reason : ''
-      if (!Number.isFinite(amount) || amount <= 0 || !reason.trim()) {
-        return NextResponse.json({ error: 'المبلغ والسبب مطلوبان' }, { status: 400 })
-      }
-      const result = await transferMainSafeToFixedFloat(session, amount, reason, req.headers.get('idempotency-key') ?? (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined))
-      return NextResponse.json(result, { status: 200 })
-    }
-
-    return NextResponse.json({ error: 'إجراء غير معروف' }, { status: 400 })
+    const key = req.headers.get('idempotency-key') ?? (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined)
+    return NextResponse.json(await operation(session, amount, reason, key, body.branchId))
   } catch (e) {
     if (e instanceof FloatError) return NextResponse.json({ error: e.message }, { status: e.status })
     return NextResponse.json({ error: 'فشلت العملية' }, { status: 500 })

@@ -43,8 +43,14 @@ function fixture() {
       count: async ({ where }: any) => s.items.filter((i: any) => match(i, where)).length,
       create: async ({ data }: any) => { const row = { ...item(BigInt(s.items.length + 1)), ...data }; s.items.push(row); return row },
       update: async ({ where, data }: any) => { const row = s.items.find((i: any) => i.id === where.id); Object.assign(row, data); return row },
+      updateMany: async ({ where, data }: any) => {
+        const matched = s.items.filter((item: any) => match(item, where))
+        for (const item of matched) Object.assign(item, data)
+        return { count: matched.length }
+      },
     },
     inventoryReservation: { findMany: async () => [], count: async () => 0, createMany: async () => ({ count: 0 }) },
+    modifierInventoryMapping: { findMany: async () => [] },
     payment: { count: async () => s.paid > 0 ? 1 : 0, aggregate: async () => ({ _sum: { amount: d(s.paid) } }) },
     financialOperation: { findUnique: async ({ where }: any) => s.operations.find((o: any) => match(o, where.branchId_actorId_operationType_idempotencyKey)) ?? null, create: async ({ data }: any) => { s.operations.push(data); return data } },
     auditLog: { create: async ({ data }: any) => { if (s.failAudit) throw Error('audit failed'); s.audits.push(data); return data } },

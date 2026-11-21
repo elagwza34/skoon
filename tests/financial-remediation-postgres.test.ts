@@ -23,8 +23,112 @@ test('financial remediation PostgreSQL concurrency and ledger acceptance', { ski
   const payments = await import('../src/lib/staff-payments-write')
   const float = await import('../src/lib/staff-float')
   const payroll = await import('../src/lib/staff-payroll-write')
+  const { assignInvoiceDebt, getOwnerInvoiceDebts } = await import('../src/lib/staff-invoice-debts')
+  const { getCashierInvoices } = await import('../src/lib/staff-invoices')
+  const { openShift } = await import('../src/lib/staff-shifts')
+  const { groupInvoiceDebts, resolveInvoiceRange } = await import('../src/lib/owner-invoice-view')
+  const { getProductRecipe, saveProductRecipe } = await import('../src/lib/staff-product-recipes')
+  const { createStockIngredient, recordInventoryMovement } = await import('../src/lib/staff-inventory-write')
+  const { consumeOrderReservations, reserveOrderInventory, serveOrderItemInventory } = await import('../src/lib/staff-inventory-engine')
+  const { getStaffInventory } = await import('../src/lib/staff-inventory')
   const order = () => db.order.create({ data: { branchId: branch.id, cafeTableId: table.id, orderNumber: `FIX-${randomUUID().slice(0, 8)}`, orderRef: randomUUID().replaceAll('-', '').slice(0, 24), status: 'served', source: 'pos', itemsSubtotal: '100', total: '100', paymentStatus: 'unpaid' } })
   try {
+    await t.test('recipe changes preserve existing reservations and extras combine into a single deduction', async () => {
+      const managerRole = await db.role.upsert({ where: { slug: 'manager' }, create: { slug: 'manager', name: 'Manager' }, update: {} })
+      const staff = await db.user.create({ data: { id: randomUUID(), branchId: branch.id, roleId: managerRole.id, name: 'Recipe manager' } })
+      const manager = { ...owner, id: staff.id, role: 'manager' as const, permissions: ['inventory.manage'] }
+      const addStock = async (name: string, unit: string) => {
+        const item = await createStockIngredient(manager, { branchId: branch.id.toString(), name, unit })
+        await recordInventoryMovement(manager, item.id, { type: 'inbound', quantity: '1000', unitCost: '1' })
+        return item.id
+      }
+      const coffee = await addStock('Coffee', 'g')
+      const milk = await addStock('Milk', 'ml')
+      const category = await db.category.create({ data: { branchId: branch.id, name: 'Recipe drinks', slug: `drinks-${suffix}` } })
+      const product = await db.product.create({ data: { branchId: branch.id, categoryId: category.id, name: 'Latte', price: '100' } })
+      const variant = await db.productVariant.create({ data: { productId: product.id, combinationKey: 'large', price: '100' } })
+      const group = await db.productOption.create({ data: { branchId: branch.id, name: 'Extras', type: 'single' } })
+      const option = await db.productOptionValue.create({ data: { productOptionId: group.id, value: 'Extra shot' } })
+      await db.productOptionAssignment.create({ data: { productId: product.id, productOptionId: group.id } })
+      const id = product.id.toString()
+      const ingredient = (inventoryItemId: string, quantity: string) => ({ inventoryItemId, quantity })
+      const size = (coffeeAmount: string) => ({ mode: 'variant', variantId: variant.id.toString(), ingredients: [ingredient(coffee, coffeeAmount), ingredient(milk, '220')] })
+      const addLine = async (orderId: bigint, quantity: number) => db.orderItem.create({
+        data: { orderId, productId: product.id, productVariantId: variant.id, productName: product.name,
+          quantity, unitPrice: '100', lineTotal: String(100 * quantity),
+          optionsSnapshot: { version: 1, groups: [{ optionId: option.id.toString() }] } },
+      })
+      const untrackedOrder = await order()
+      const untrackedLine = await addLine(untrackedOrder.id, 1)
+      await db.$transaction(tx => reserveOrderInventory(tx, untrackedOrder.id))
+      assert.equal((await db.orderItem.findUniqueOrThrow({ where: { id: untrackedLine.id } })).inventoryTrackedAtDispatch, false)
+      await assert.rejects(saveProductRecipe({ ...manager, role: 'cashier' }, id, size('22')), { status: 403 })
+      await saveProductRecipe(manager, id, {
+        mode: 'recipe', yieldQuantity: '1',
+        ingredients: [{ ...ingredient(coffee, '18'), wastePercent: '0' }, { ...ingredient(milk, '150'), wastePercent: '0' }],
+      })
+      await saveProductRecipe(owner, id, size('22'))
+      await saveProductRecipe(manager, id, { mode: 'modifier', optionId: option.id.toString(), ingredients: [ingredient(coffee, '4.125')] })
+      const workspace = await getProductRecipe(manager, id)
+      assert.equal(workspace.modifiers[0].ingredients[0].quantity, '4.125')
+      assert.equal(workspace.base.mode, 'recipe')
+      await db.$transaction(tx => serveOrderItemInventory(tx, untrackedOrder.id, untrackedLine.id, 1, manager.id))
+      assert.equal(await db.inventoryTransaction.count({ where: { orderItemId: untrackedLine.id } }), 0)
+      const firstOrder = await order()
+      const firstLine = await addLine(firstOrder.id, 2)
+      await db.$transaction(tx => reserveOrderInventory(tx, firstOrder.id))
+      const coffeeReservation = (orderItemId: bigint) => db.inventoryReservation.findUniqueOrThrow({
+        where: { orderItemId_inventoryItemId: { orderItemId, inventoryItemId: BigInt(coffee) } },
+      })
+      assert.equal((await coffeeReservation(firstLine.id)).quantity.toFixed(3), '52.250')
+      await saveProductRecipe(manager, id, size('24'))
+      await db.$transaction(tx => serveOrderItemInventory(tx, firstOrder.id, firstLine.id, 1, manager.id))
+      assert.equal((await coffeeReservation(firstLine.id)).consumedQuantity.toFixed(3), '26.125')
+      assert.equal((await db.inventoryItem.findUniqueOrThrow({ where: { id: BigInt(coffee) } })).currentStock.toFixed(3), '973.875')
+      const stock = (await getStaffInventory(manager)).items.find(item => item.id === coffee)!
+      assert.equal(stock.reservedQty, '26.125')
+      const secondOrder = await order()
+      const secondLine = await addLine(secondOrder.id, 1)
+      await db.$transaction(tx => reserveOrderInventory(tx, secondOrder.id))
+      assert.equal((await coffeeReservation(secondLine.id)).quantity.toFixed(3), '28.125')
+      await db.$transaction(tx => consumeOrderReservations(tx, secondOrder.id, manager.id, 'waste', 'Cancelled after preparation'))
+      assert.equal((await coffeeReservation(secondLine.id)).status, 'consumed')
+      assert.equal(await db.wasteEvent.count({ where: { orderItemId: secondLine.id } }), 2)
+    })
+    await t.test('invoice debt is recorded once and collected through the original invoice', async () => {
+      const invoice = await order()
+      const staffRole = await db.role.upsert({ where: { slug: 'cashier' }, create: { slug: 'cashier', name: 'Cashier' }, update: {} })
+      const worker = await db.user.create({ data: { id: randomUUID(), branchId: branch.id, roleId: staffRole.id, name: 'Invoice debtor' } })
+      await db.payment.create({ data: { orderId: invoice.id, branchId: branch.id, amount: '30', amountDue: '100', method: 'cash', status: 'completed' } })
+      const input = { debtorId: worker.id, reason: 'Verified consumption', expectedAmount: '70.00' }
+      await assert.rejects(assignInvoiceDebt({ ...owner, role: 'cashier' }, invoice.id.toString(), input), { status: 403 })
+      await assert.rejects(assignInvoiceDebt(owner, invoice.id.toString(), { ...input, expectedAmount: '100.00' }), { status: 409 })
+      const assigned = await assignInvoiceDebt(owner, invoice.id.toString(), input)
+      assert.deepEqual(await assignInvoiceDebt(owner, invoice.id.toString(), input), assigned)
+      await assert.rejects(assignInvoiceDebt(owner, invoice.id.toString(), { ...input, debtorId: owner.id }), { status: 409 })
+      assert.equal(await db.payment.count({ where: { orderId: invoice.id } }), 1)
+      assert.equal(await db.auditLog.count({ where: { action: 'invoice.debt.assign', entityId: invoice.id } }), 1)
+      assert.equal((await db.order.findUniqueOrThrow({ where: { id: invoice.id } })).paymentStatus, 'unpaid')
+
+      const cashier = { ...owner, id: worker.id, name: worker.name, role: 'cashier' as const }
+      const shift = await openShift(cashier, { openingCash: 0 })
+      const payment = await payments.finalizeOrderPayment(cashier, invoice.id.toString(), { method: 'cash', received: '70.00', idempotencyKey: randomUUID() })
+      assert.equal((await db.payment.findUniqueOrThrow({ where: { id: BigInt(payment.paymentId) } })).shiftId, BigInt(shift.id))
+      const [settled] = await getCashierInvoices(owner, { orderId: invoice.id })
+      const workspace = await getOwnerInvoiceDebts(owner)
+      const [reported] = groupInvoiceDebts([{ ...settled, debt: workspace.debts[settled.id] }], resolveInvoiceRange('all', '', ''))
+      assert.deepEqual([reported.amount, reported.paid, reported.remaining, reported.invoices[0].status], ['70.00', '70.00', '0.00', 'paid'])
+    })
+    await t.test('concurrent invoice assignments have only one debtor', async () => {
+      const invoice = await order()
+      const competingOwner = await db.user.create({ data: { id: randomUUID(), roleId: role.id, name: 'Second owner' } })
+      const assign = (debtorId: string) => assignInvoiceDebt(owner, invoice.id.toString(), { debtorId, reason: 'Verified debt', expectedAmount: '100.00' })
+      const results = await Promise.allSettled([assign(owner.id), assign(competingOwner.id)])
+      assert.equal(results.filter(result => result.status === 'fulfilled').length, 1)
+      assert.equal((results.find(result => result.status === 'rejected') as PromiseRejectedResult).reason.status, 409)
+      assert.equal(await db.invoiceDebt.count({ where: { orderId: invoice.id } }), 1)
+      assert.equal(await db.payment.count({ where: { orderId: invoice.id } }), 0)
+    })
     await t.test('same bank reference concurrently settles exactly one of two orders', async () => {
       const [one, two] = await Promise.all([order(), order()])
       const input = { method: 'instapay', electronicPaymentConfirmed: true, externalTransactionReference: `BANK-${suffix}` }
@@ -79,6 +183,46 @@ test('financial remediation PostgreSQL concurrency and ledger acceptance', { ski
       const addition = await db.financialMovement.create({ data: { branchId: branch.id, type: 'fixed_float_addition', amount: '100', sourceAccount: 'OPERATIONAL_EXPENSE', destinationAccount: 'FIXED_FLOAT', reason: 'Unbacked legacy fixture' } })
       await assert.rejects(float.reverseFixedFloatMovement(owner, addition.id.toString(), 'Reverse legacy addition'), (error: any) => error.status === 409)
       assert.equal((await float.getMainSafeSummary(owner)).balance, before)
+    })
+    await t.test('baseline and Main Safe transfer wait for the same branch lock', async () => {
+      const reconciliationBranch = await db.cafeBranch.create({ data: { code: `LOCK-${suffix}`, name: 'Float lock fixture' } })
+      const branchOwner = { ...owner, branchId: null }
+      const branchId = reconciliationBranch.id.toString()
+      const originalBalance = (await float.getMainSafeSummary(owner)).balance
+      await float.depositToMainSafe(branchOwner, 10, 'Verified cash fixture', randomUUID(), branchId)
+      const baselineInput = { branchId, amount: 20, reason: 'Counted cash fixture', confirmed: true, idempotencyKey: randomUUID() }
+      let baseline: ReturnType<typeof float.establishFixedFloatBaseline> | undefined
+      let transfer: ReturnType<typeof float.transferMainSafeToFixedFloat> | undefined
+      try {
+        await db.$transaction(async tx => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('shared-float:' || ${branchId}))`
+          async function waitForBlockedOperations(expected: number) {
+            for (let attempt = 0; attempt < 50; attempt++) {
+              const [{ count }] = await tx.$queryRaw<{ count: number }[]>`
+                SELECT count(*)::int AS count
+                FROM pg_locks AS holder
+                JOIN pg_locks AS waiter USING (locktype, database, classid, objid, objsubid)
+                WHERE holder.pid = pg_backend_pid() AND holder.locktype = 'advisory'
+                  AND holder.granted AND NOT waiter.granted
+              `
+              if (count >= expected) return
+              await new Promise(resolve => setTimeout(resolve, 20))
+            }
+            assert.fail(`Expected ${expected} operations waiting for the branch lock`)
+          }
+          baseline = float.establishFixedFloatBaseline(branchOwner, baselineInput)
+          void baseline.catch(() => {})
+          await waitForBlockedOperations(1)
+          transfer = float.transferMainSafeToFixedFloat(branchOwner, 10, 'Cash transfer fixture', randomUUID(), branchId)
+          void transfer.catch(() => {})
+          await waitForBlockedOperations(2)
+        })
+      } finally {
+        await Promise.all([baseline, transfer])
+      }
+      assert.equal((await float.getSharedFloatSummary(branchOwner, branchId)).available, '30.00')
+      assert.equal((await float.getMainSafeSummary(branchOwner, branchId)).balance, '0.00')
+      assert.equal((await float.getMainSafeSummary(owner)).balance, originalBalance)
     })
   } finally { await db.$disconnect() }
 })

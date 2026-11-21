@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client'
+import { canManageProductRecipe } from '@/lib/product-recipe-input'
 import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
 import { ROLE } from '@/lib/authz'
@@ -65,9 +67,9 @@ function requireProductManager(session: StaffSession) {
   if (!canManageProducts(session.role)) throw new CatalogError('Forbidden', 403)
 }
 
-async function validateAttributeIds(branchId: bigint, attributeIds: string[]): Promise<void> {
+async function validateAttributeIds(branchId: bigint, attributeIds: string[], client: Prisma.TransactionClient = prisma): Promise<void> {
   if (!attributeIds.length) return
-  const found = await prisma.productAttribute.findMany({
+  const found = await client.productAttribute.findMany({
     where: { branchId, id: { in: attributeIds.map((id) => BigInt(id)) }, isActive: true, archivedAt: null },
     select: { id: true },
   })
@@ -77,10 +79,10 @@ async function validateAttributeIds(branchId: bigint, attributeIds: string[]): P
 }
 
 
-async function resolveInventoryItem(branchId: bigint, inventoryItemId: string | null | undefined) {
+async function resolveInventoryItem(branchId: bigint, inventoryItemId: string | null | undefined, client: Prisma.TransactionClient = prisma) {
   if (inventoryItemId === undefined) return undefined
   if (inventoryItemId === null) return null
-  const item = await prisma.inventoryItem.findFirst({
+  const item = await client.inventoryItem.findFirst({
     where: { id: BigInt(inventoryItemId), branchId, isActive: true, deletedAt: null },
     select: { id: true },
   })
@@ -126,14 +128,16 @@ export interface CreateVariantsInput {
 export async function createVariantsForProduct(
   productId: bigint,
   input: CreateVariantsInput,
+  client?: Prisma.TransactionClient,
 ): Promise<string[]> {
+  if (!client) return prisma.$transaction(tx => createVariantsForProduct(productId, input, tx))
   if (!input.attributeIds.length) return []
   if (!input.variants.length) return []
 
   // Build a map: valueId -> owning attributeId
   const valueToAttribute = new Map<string, string>()
   for (const attrId of input.attributeIds) {
-    const attrs = await prisma.productAttribute.findUnique({
+    const attrs = await client.productAttribute.findUnique({
       where: { id: BigInt(attrId) },
       select: { values: true },
     })
@@ -183,7 +187,7 @@ export async function createVariantsForProduct(
     usedKeys.add(combinationKey)
 
     // Create the variant row
-    const variant = await prisma.productVariant.create({
+    const variant = await client.productVariant.create({
       data: {
         productId,
         combinationKey,
@@ -208,37 +212,34 @@ export async function createVariantsForProduct(
     }
   }
 
-  // Bulk create variants (we already created them one by one in the loop; keep this for consistency).
-  // The loop above already persisted each variant. Bulk insert bonus rows for speed is optional.
+  await client.productVariantValue.createMany({ data: variantValues })
+  if (mappingRows.length) await client.variantInventoryMapping.createMany({ data: mappingRows })
 
-  await prisma.$transaction([
-    prisma.productVariantValue.createMany({ data: variantValues }),
-    prisma.variantInventoryMapping.createMany({ data: mappingRows }),
-  ])
-
-  const created = await prisma.productVariant.findMany({
+  const created = await client.productVariant.findMany({
     where: { productId, combinationKey: { in: Array.from(usedKeys) } },
     select: { id: true },
   })
   return created.map((v) => v.id.toString())
 }
 
-async function setProductModifierAssignments(branchId: bigint, productId: bigint, groupIds: string[] | undefined) {
+async function setProductModifierAssignments(branchId: bigint, productId: bigint, groupIds: string[] | undefined, client?: Prisma.TransactionClient): Promise<void> {
   if (groupIds === undefined) return
+  if (!client) return prisma.$transaction(tx => setProductModifierAssignments(branchId, productId, groupIds, tx))
   const unique = [...new Set(groupIds)]
   if (unique.length) {
-    const count = await prisma.productOption.count({ where: { id: { in: unique.map(BigInt) }, branchId } })
+    const count = await client.productOption.count({ where: { id: { in: unique.map(BigInt) }, branchId } })
     if (count !== unique.length) throw new CatalogError('إحدى مجموعات الإضافات لا تتبع فرع المنتج.', 422)
   }
-  await prisma.$transaction(async (tx) => {
-    await tx.productOptionAssignment.deleteMany({ where: { productId } })
-    if (unique.length) await tx.productOptionAssignment.createMany({ data: unique.map((id, index) => ({ productId, productOptionId: BigInt(id), sortOrder: index })) })
-  })
+  await client.productOptionAssignment.deleteMany({ where: { productId } })
+  if (unique.length) await client.productOptionAssignment.createMany({ data: unique.map((id, index) => ({ productId, productOptionId: BigInt(id), sortOrder: index })) })
 }
 export async function createStaffProduct(session: StaffSession, branchIdRaw: string | undefined, input: unknown) {
   requireProductManager(session)
   const parsed = productSchema.safeParse(input)
   if (!parsed.success) throw new CatalogError(parsed.error.issues[0]?.message ?? 'بيانات غير صالحة', 400)
+  if (!canManageProductRecipe(session.role, session.permissions) && (parsed.data.inventoryItemId || parsed.data.variants?.some(variant => variant.inventoryItemId))) {
+    throw new CatalogError('ربط المخزون متاح للمالك ومدير الفرع بصلاحية إدارة المخزون.', 403)
+  }
 
   const branchId = await resolveCatalogBranch(session, branchIdRaw)
 
@@ -341,87 +342,102 @@ export async function updateStaffProduct(session: StaffSession, id: string, inpu
   const parsed = productSchema.partial().safeParse(input)
   if (!parsed.success) throw new CatalogError(parsed.error.issues[0]?.message ?? 'بيانات غير صالحة', 400)
 
-  const row = await prisma.product.findUnique({
-    where: { id: BigInt(id) }, select: { id: true, branchId: true, isActive: true, deletedAt: true },
-  })
-  if (!row) throw new CatalogError('المنتج غير موجود', 404)
-  if (!staffCanAccessBranch(session, row.branchId)) throw new CatalogError('Forbidden', 403)
-  if (!row.isActive || row.deletedAt) throw new CatalogError('Product not found', 404)
-
-  const data: Record<string, unknown> = {}
-  if (parsed.data.name !== undefined) data.name = parsed.data.name.trim()
-  if (parsed.data.description !== undefined) data.description = parsed.data.description.trim() || null
-  if (parsed.data.price !== undefined) data.price = parsed.data.price
-  if (parsed.data.isAvailable !== undefined) data.isAvailable = parsed.data.isAvailable
-  if (parsed.data.taxRate !== undefined) data.taxRate = parsed.data.taxRate
-  if (parsed.data.inventoryItemId !== undefined) data.inventoryItemId = await resolveInventoryItem(row.branchId, parsed.data.inventoryItemId)
-  if (parsed.data.categoryId !== undefined) {
-    const cat = await prisma.category.findFirst({
-      where: { id: BigInt(parsed.data.categoryId), branchId: row.branchId, deletedAt: null },
-      select: { id: true },
+  return prisma.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM products WHERE id = ${BigInt(id)} FOR UPDATE`
+    const row = await tx.product.findUnique({
+      where: { id: BigInt(id) }, select: { id: true, branchId: true, isActive: true, deletedAt: true, inventoryItemId: true },
     })
-    if (!cat) throw new CatalogError('التصنيف غير موجود في هذا الفرع', 404)
-    data.categoryId = cat.id
-  }
+    if (!row) throw new CatalogError('المنتج غير موجود', 404)
+    if (!staffCanAccessBranch(session, row.branchId)) throw new CatalogError('Forbidden', 403)
+    if (!row.isActive || row.deletedAt) throw new CatalogError('Product not found', 404)
 
-  await prisma.product.update({ where: { id: row.id }, data })
+    const inventoryChanged = parsed.data.inventoryItemId !== undefined
+      && parsed.data.inventoryItemId !== (row.inventoryItemId?.toString() ?? null)
+    if (!canManageProductRecipe(session.role, session.permissions) && (inventoryChanged || parsed.data.variants?.some(variant => variant.inventoryItemId))) {
+      throw new CatalogError('ربط المخزون متاح للمالك ومدير الفرع بصلاحية إدارة المخزون.', 403)
+    }
+    if (inventoryChanged && parsed.data.inventoryItemId && await tx.recipe.count({ where: { productId: row.id, isActive: true, deletedAt: null } })) {
+      throw new CatalogError('غيّر طريقة الخصم من شاشة الريسبي والمخزون.', 409)
+    }
+    if (parsed.data.variants !== undefined && await tx.variantInventoryMapping.count({ where: { variant: { productId: row.id } } })) {
+      throw new CatalogError('إعدادات الأحجام مرتبطة بمخزون. راجع المقادير من شاشة الريسبي والمخزون قبل استبدال الأحجام.', 409)
+    }
 
-  await setProductModifierAssignments(row.branchId, row.id, parsed.data.modifierGroupIds)
-
-  // Replace attributes if provided
-  if (parsed.data.attributes !== undefined) {
-    await prisma.productAttributeAssignment.deleteMany({ where: { productId: row.id } })
-    if (parsed.data.attributes.length > 0) {
-      await validateAttributeIds(row.branchId, parsed.data.attributes.map((a) => a.attributeId))
-      await prisma.productAttributeAssignment.createMany({
-        data: parsed.data.attributes.map((a, idx) => ({
-          productId: row.id,
-          attributeId: BigInt(a.attributeId),
-          isRequired: a.isRequired ?? false,
-          minSelections: a.isRequired ? Math.max(1, a.minSelections ?? 1) : Math.max(0, a.minSelections ?? 0),
-          maxSelections: Math.max(a.isRequired ? Math.max(1, a.minSelections ?? 1) : Math.max(0, a.minSelections ?? 0), a.maxSelections ?? (a.isRequired ? Math.max(1, a.minSelections ?? 1) : Math.max(0, a.minSelections ?? 0))),
-          sortOrder: idx,
-        })),
+    const data: Record<string, unknown> = {}
+    if (parsed.data.name !== undefined) data.name = parsed.data.name.trim()
+    if (parsed.data.description !== undefined) data.description = parsed.data.description.trim() || null
+    if (parsed.data.price !== undefined) data.price = parsed.data.price
+    if (parsed.data.isAvailable !== undefined) data.isAvailable = parsed.data.isAvailable
+    if (parsed.data.taxRate !== undefined) data.taxRate = parsed.data.taxRate
+    if (parsed.data.inventoryItemId !== undefined) data.inventoryItemId = await resolveInventoryItem(row.branchId, parsed.data.inventoryItemId, tx)
+    if (parsed.data.categoryId !== undefined) {
+      const cat = await tx.category.findFirst({
+        where: { id: BigInt(parsed.data.categoryId), branchId: row.branchId, deletedAt: null },
+        select: { id: true },
       })
-    }
-  }
-
-  // Replace variants if provided
-  if (parsed.data.variants !== undefined) {
-    const existing = await prisma.productVariant.findMany({ where: { productId: row.id }, select: { id: true } })
-    const existingIds = existing.map((v) => v.id)
-    if (existingIds.length > 0) {
-      await prisma.productVariantValue.deleteMany({ where: { variantId: { in: existingIds } } })
-      await prisma.variantInventoryMapping.deleteMany({ where: { variantId: { in: existingIds } } })
-      await prisma.productVariant.deleteMany({ where: { id: { in: existingIds } } })
+      if (!cat) throw new CatalogError('التصنيف غير موجود في هذا الفرع', 404)
+      data.categoryId = cat.id
     }
 
-    const attributeIds = parsed.data.attributes?.map((a) => a.attributeId) ?? (await (async () => {
-      const assignments = await prisma.productAttributeAssignment.findMany({ where: { productId: row.id }, select: { attributeId: true } })
-      return assignments.map((a) => a.attributeId.toString())
-    })())
+    await tx.product.update({ where: { id: row.id }, data })
 
-    if (parsed.data.variants.length > 0) {
-      const resolvedVariants: Array<{ valueIds: string[]; price: number; inventoryItemId: string | null }> = []
-      for (const v of parsed.data.variants) {
-        let resolvedItemId: string | null = null
-        if (v.inventoryItemId !== undefined && v.inventoryItemId !== null) {
-          resolvedItemId = (await resolveInventoryItem(row.branchId, v.inventoryItemId))?.toString() ?? null
-        }
-        resolvedVariants.push({
-          valueIds: v.valueIds.map((x) => x.valueId),
-          price: v.price,
-          inventoryItemId: v.inventoryItemId === null ? null : resolvedItemId,
+    await setProductModifierAssignments(row.branchId, row.id, parsed.data.modifierGroupIds, tx)
+
+    // Replace attributes if provided
+    if (parsed.data.attributes !== undefined) {
+      await tx.productAttributeAssignment.deleteMany({ where: { productId: row.id } })
+      if (parsed.data.attributes.length > 0) {
+        await validateAttributeIds(row.branchId, parsed.data.attributes.map((a) => a.attributeId), tx)
+        await tx.productAttributeAssignment.createMany({
+          data: parsed.data.attributes.map((a, idx) => ({
+            productId: row.id,
+            attributeId: BigInt(a.attributeId),
+            isRequired: a.isRequired ?? false,
+            minSelections: a.isRequired ? Math.max(1, a.minSelections ?? 1) : Math.max(0, a.minSelections ?? 0),
+            maxSelections: Math.max(a.isRequired ? Math.max(1, a.minSelections ?? 1) : Math.max(0, a.minSelections ?? 0), a.maxSelections ?? (a.isRequired ? Math.max(1, a.minSelections ?? 1) : Math.max(0, a.minSelections ?? 0))),
+            sortOrder: idx,
+          })),
         })
       }
-      await createVariantsForProduct(row.id, {
-        attributeIds,
-        variants: resolvedVariants,
-      })
     }
-  }
 
-  return { id }
+    // Replace variants if provided
+    if (parsed.data.variants !== undefined) {
+      const existing = await tx.productVariant.findMany({ where: { productId: row.id }, select: { id: true } })
+      const existingIds = existing.map((v) => v.id)
+      if (existingIds.length > 0) {
+        await tx.productVariantValue.deleteMany({ where: { variantId: { in: existingIds } } })
+        await tx.variantInventoryMapping.deleteMany({ where: { variantId: { in: existingIds } } })
+        await tx.productVariant.deleteMany({ where: { id: { in: existingIds } } })
+      }
+
+      const attributeIds = parsed.data.attributes?.map((a) => a.attributeId) ?? (await (async () => {
+        const assignments = await tx.productAttributeAssignment.findMany({ where: { productId: row.id }, select: { attributeId: true } })
+        return assignments.map((a) => a.attributeId.toString())
+      })())
+
+      if (parsed.data.variants.length > 0) {
+        const resolvedVariants: Array<{ valueIds: string[]; price: number; inventoryItemId: string | null }> = []
+        for (const v of parsed.data.variants) {
+          let resolvedItemId: string | null = null
+          if (v.inventoryItemId !== undefined && v.inventoryItemId !== null) {
+            resolvedItemId = (await resolveInventoryItem(row.branchId, v.inventoryItemId, tx))?.toString() ?? null
+          }
+          resolvedVariants.push({
+            valueIds: v.valueIds.map((x) => x.valueId),
+            price: v.price,
+            inventoryItemId: v.inventoryItemId === null ? null : resolvedItemId,
+          })
+        }
+        await createVariantsForProduct(row.id, {
+          attributeIds,
+          variants: resolvedVariants,
+        }, tx)
+      }
+    }
+
+    return { id }
+  })
 }
 
 export async function toggleProductAvailability(session: StaffSession, id: string) {

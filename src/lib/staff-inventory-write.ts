@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
 import { ROLE, hasAtLeast } from '@/lib/authz'
 import { staffCanAccessBranch, type StaffSession } from '@/lib/session'
+import { canManageProductRecipe, recipeEntityId } from '@/lib/product-recipe-input'
 
 /**
  * Inventory write — server-only. Manager+ only, branch-scoped.
@@ -37,7 +38,9 @@ export const MOVEMENT_LABELS: Record<MovementType, string> = {
 const movementSchema = z.object({
   type: z.enum(['inbound', 'outbound', 'adjustment']),
   // inbound/outbound: quantity to move. adjustment: the counted actual stock.
-  quantity: z.coerce.number().positive('الكمية يجب أن تكون أكبر من صفر').max(9_999_999),
+  quantity: z.preprocess(value => (
+    typeof value === 'number' || (typeof value === 'string' && value.trim()) ? value : undefined
+  ), z.coerce.number().min(0).max(9_999_999).refine(value => round3(value) === value, 'الكمية تقبل حتى 3 منازل عشرية')),
   notes: z.string().trim().max(255).optional(),
   unitCost: z.coerce.number().positive().max(9_999_999).optional(),
   expiresAt: z.coerce.date().optional(),
@@ -51,6 +54,32 @@ export interface MovementResult {
   quantityAfter: string
 }
 
+const inventoryItemInput = z.object({
+  branchId: recipeEntityId,
+  name: z.string().trim().min(1).max(100),
+  unit: z.string().trim().min(1).max(20),
+}).strict()
+
+export async function createStockIngredient(session: StaffSession, input: unknown) {
+  if (!canManageProductRecipe(session.role, session.permissions)) throw new InventoryError('إضافة أصناف المخزون تحتاج صلاحية إدارة المخزون.', 403)
+  const parsed = inventoryItemInput.safeParse(input)
+  if (!parsed.success) throw new InventoryError('اختر الفرع وأدخل اسم الصنف ووحدة القياس.', 422)
+  const { name, unit } = parsed.data
+  const branchId = BigInt(parsed.data.branchId)
+  if (!staffCanAccessBranch(session, branchId)) throw new InventoryError('الفرع خارج صلاحياتك.', 403)
+  return prisma.$transaction(async tx => {
+    const [branch] = await tx.$queryRaw<{ id: bigint }[]>`SELECT id FROM branches WHERE id = ${branchId} AND is_active FOR UPDATE`
+    if (!branch) throw new InventoryError('الفرع غير متاح.', 404)
+    if (await tx.inventoryItem.count({ where: { branchId, name: { equals: name, mode: 'insensitive' }, deletedAt: null } })) {
+      throw new InventoryError('فيه صنف بنفس الاسم في الفرع.', 409)
+    }
+    const item = await tx.inventoryItem.create({ data: { branchId, name, unit }, select: { id: true } })
+    await tx.auditLog.create({ data: { userId: session.id, branchId, action: 'inventory.item.create',
+      entityType: 'inventory_item', entityId: item.id, newValues: { name, unit } } })
+    return { id: item.id.toString() }
+  })
+}
+
 export async function recordInventoryMovement(
   session: StaffSession,
   itemIdRaw: string,
@@ -62,6 +91,7 @@ export async function recordInventoryMovement(
   const parsed = movementSchema.safeParse(input)
   if (!parsed.success) throw new InventoryError(parsed.error.issues[0]?.message ?? 'بيانات غير صالحة', 400)
   const { type, quantity, notes } = parsed.data
+  if (type !== 'adjustment' && quantity <= 0) throw new InventoryError('الكمية يجب أن تكون أكبر من صفر.', 400)
   if (type === 'inbound' && !parsed.data.unitCost) throw new InventoryError('Unit cost is required for a receipt', 400)
   if (parsed.data.expiresAt && parsed.data.expiresAt <= new Date()) throw new InventoryError('Expiry must be in the future', 400)
 
@@ -89,22 +119,22 @@ export async function recordInventoryMovement(
     let newStock: number
     if (type === 'inbound') {
       delta = quantity
-      newStock = round2(currentStock + quantity)
+      newStock = round3(currentStock + quantity)
     } else if (type === 'outbound') {
       if (quantity > currentStock + 1e-9)
         throw new InventoryError('الكمية المصروفة أكبر من المخزون الحالي', 400)
       delta = -quantity
-      newStock = round2(currentStock - quantity)
+      newStock = round3(currentStock - quantity)
     } else {
       // adjustment → set to the counted value
-      delta = round2(quantity - currentStock)
-      newStock = round2(quantity)
+      delta = round3(quantity - currentStock)
+      newStock = round3(quantity)
     }
     if (newStock < 0) throw new InventoryError('المخزون لا يمكن أن يكون سالباً', 400)
 
     await tx.inventoryItem.update({
       where: { id: item.id },
-      data: { currentStock: newStock.toFixed(2) },
+      data: { currentStock: newStock.toFixed(3) },
     })
 
     const txn = await tx.inventoryTransaction.create({
@@ -112,8 +142,8 @@ export async function recordInventoryMovement(
         inventoryItemId: item.id,
         branchId: item.branchId,
         type,
-        quantity: delta.toFixed(2),
-        quantityAfter: newStock.toFixed(2),
+        quantity: delta.toFixed(3),
+        quantityAfter: newStock.toFixed(3),
         referenceType: 'manual',
         unitCost: type === 'inbound' ? parsed.data.unitCost!.toFixed(4) : null,
         costTotal: type === 'inbound' ? (parsed.data.unitCost! * quantity).toFixed(2) : '0',
@@ -135,14 +165,14 @@ export async function recordInventoryMovement(
     return {
       id: txn.id.toString(),
       type,
-      delta: delta.toFixed(2),
-      quantityAfter: newStock.toFixed(2),
+      delta: delta.toFixed(3),
+      quantityAfter: newStock.toFixed(3),
     }
   })
 
   return result
 }
 
-function round2(n: number): number {
-  return Math.round(n * 100) / 100
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000
 }
