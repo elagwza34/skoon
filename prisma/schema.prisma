@@ -79,8 +79,9 @@ model CafeBranch {
 
 model ManualCustomer {
   id        BigInt   @id @default(autoincrement())
-  name      String   @db.VarChar(60)
+  name      String   @db.VarChar(100)
   phone     String   @db.VarChar(30)
+  deleted   Boolean  @default(false)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@unique([phone, name])

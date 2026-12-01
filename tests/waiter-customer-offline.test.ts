@@ -50,3 +50,21 @@ test('waiter order creation stores optional customer name/phone and permits eith
     assert.equal(written.total, '100.00')
   }
 })
+
+test('deleted customers stay hidden without hiding another customer with the same name', async () => {
+  const { getStaffCustomers } = await import('../src/lib/staff-customers')
+  const session = { id: 'owner', role: 'owner' as const, branchId: null, permissions: [], name: 'Owner', email: null }
+  const group = (customerName: string, customerPhone: string | null) => ({
+    customerName, customerPhone, _count: { customerName: 1 }, _sum: { total: 10 }, _max: { createdAt: new Date() },
+  })
+  ;(globalThis as any).prisma = {
+    order: { groupBy: async () => [group('Same name', '01012345678'), group('Same name', '01112345678'), group('No phone', null)] },
+    manualCustomer: { findMany: async () => [
+      { name: 'Same name', phone: '01012345678', deleted: true },
+      { name: 'No phone', phone: '', deleted: true },
+      { name: 'Manual only', phone: '01000000000', deleted: true },
+    ] },
+  }
+  const rows = await getStaffCustomers(session)
+  assert.deepEqual(rows.map(({ name, phone }) => [name, phone]), [['Same name', '01112345678']])
+})

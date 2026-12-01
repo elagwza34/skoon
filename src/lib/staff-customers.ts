@@ -24,7 +24,10 @@ export async function getStaffCustomers(session: StaffSession): Promise<Customer
       _sum: { total: true },
       _max: { createdAt: true },
     }),
-    isOwner ? prisma.manualCustomer.findMany({ select: { name: true, phone: true } }) : [],
+    prisma.manualCustomer.findMany({
+      where: isOwner ? undefined : { deleted: true },
+      select: { name: true, phone: true, deleted: true },
+    }),
   ])
 
   const rows = new Map<string, CustomerRow>()
@@ -38,8 +41,11 @@ export async function getStaffCustomers(session: StaffSession): Promise<Customer
     phonesByName.set(name, phones)
   }
 
-  for (const contact of manualCustomers) {
-    rows.set(JSON.stringify([contact.name, contact.phone]), { ...contact, ordersCount: 0, totalSpent: 0, lastOrderAt: null })
+  const deletedKeys = new Set<string>()
+  for (const { name, phone, deleted } of manualCustomers) {
+    const key = JSON.stringify([name, phone || null])
+    if (deleted) deletedKeys.add(key)
+    else rows.set(key, { name, phone, ordersCount: 0, totalSpent: 0, lastOrderAt: null })
   }
 
   for (const group of groups) {
@@ -47,8 +53,11 @@ export async function getStaffCustomers(session: StaffSession): Promise<Customer
     if (!name) continue
     const knownPhones = phonesByName.get(name)
     const inferredPhone = knownPhones?.size === 1 ? [...knownPhones][0] : null
-    const phone = normalizeCustomerPhone(group.customerPhone ?? '') || inferredPhone
+    const orderPhone = normalizeCustomerPhone(group.customerPhone ?? '')
+    if (!orderPhone && deletedKeys.has(JSON.stringify([name, null]))) continue
+    const phone = orderPhone || inferredPhone
     const key = JSON.stringify([name, phone])
+    if (deletedKeys.has(key)) continue
     const row = rows.get(key) ?? { name, phone, ordersCount: 0, totalSpent: 0, lastOrderAt: null }
     row.ordersCount += group._count.customerName
     row.totalSpent += Number(group._sum.total ?? 0)

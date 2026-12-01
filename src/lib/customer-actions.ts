@@ -15,13 +15,46 @@ export async function addManualCustomer(form: FormData) {
   if (!contact.success) return { error: 'اكتب اسم العميل ورقم هاتف صحيح.' }
 
   try {
-    await prisma.manualCustomer.createMany({ data: contact.data, skipDuplicates: true })
+    const { name, phone } = contact.data
+    await prisma.manualCustomer.upsert({
+      where: { phone_name: { name, phone } },
+      create: { name, phone },
+      update: { deleted: false },
+    })
   } catch {
     return { error: 'تعذّر حفظ العميل. حاول مرة أخرى.' }
   }
 
   revalidatePath('/customers')
   return { success: 'تم حفظ العميل.' }
+}
+
+const deleteCustomerSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  phone: z.string().max(30).nullable(),
+})
+
+export async function deleteCustomer(input: { name: string; phone: string | null }) {
+  const session = await getStaffSession()
+  if (session?.role !== ROLE.OWNER) return { error: 'حذف العملاء متاح للأونر فقط.' }
+
+  const parsed = deleteCustomerSchema.safeParse(input)
+  if (!parsed.success) return { error: 'تعذّر التعرّف على العميل.' }
+  const { name, phone: customerPhone } = parsed.data
+  const phone = customerPhone ?? ''
+
+  try {
+    await prisma.manualCustomer.upsert({
+      where: { phone_name: { name, phone } },
+      create: { name, phone, deleted: true },
+      update: { deleted: true },
+    })
+  } catch {
+    return { error: 'تعذّر حذف العميل. حاول مرة أخرى.' }
+  }
+
+  revalidatePath('/customers')
+  return { success: true }
 }
 
 const occasionSchema = customerContactSchema.extend({
