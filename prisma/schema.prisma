@@ -77,6 +77,31 @@ model CafeBranch {
   @@map("branches")
 }
 
+model ManualCustomer {
+  id        BigInt   @id @default(autoincrement())
+  name      String   @db.VarChar(60)
+  phone     String   @db.VarChar(30)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([phone, name])
+  @@map("manual_customers")
+}
+
+model OccasionRequest {
+  id          BigInt   @id @default(autoincrement())
+  name        String   @db.VarChar(60)
+  phone       String   @db.VarChar(30)
+  occasion    String   @db.VarChar(60)
+  scheduledAt DateTime @map("scheduled_at") @db.Timestamp(0)
+  guests      Int
+  notes       String?  @db.VarChar(1000)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([phone, scheduledAt, occasion])
+  @@index([createdAt, id])
+  @@map("occasion_requests")
+}
+
 model Role {
   id          BigInt   @id @default(autoincrement())
   slug        String   @unique @db.VarChar(30)

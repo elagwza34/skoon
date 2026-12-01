@@ -1,6 +1,22 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
+import { readFileSync } from 'node:fs'
+
+test('waiter checkout includes the order note in the creation payload', () => {
+  const workspace = readFileSync('src/components/waiter/waiter-table-workspace.tsx', 'utf8')
+  assert.ok(workspace.includes('notes: orderNote.trim() || undefined'))
+})
+
+test('customer contact accepts Arabic digits and normalizes formatting', async () => {
+  const { customerContactSchema } = await import('../src/lib/customer-contact')
+  assert.deepEqual(customerContactSchema.parse({ name: ' Test ', phone: '۰۱۰-١٢٣٤٥٦٧٨' }), {
+    name: 'Test',
+    phone: '01012345678',
+  })
+  assert.equal(customerContactSchema.safeParse({ name: 'Test', phone: '123456abc' }).success, false)
+})
+
 test('waiter order creation stores optional customer name/phone and permits either field to be absent', async () => {
   process.env.DATABASE_URL = 'postgresql://offline:offline@127.0.0.1:1/forbidden'
   process.env.DIRECT_URL = process.env.DATABASE_URL
@@ -25,10 +41,11 @@ test('waiter order creation stores optional customer name/phone and permits eith
     $transaction: async (body: any) => body(tx),
   }
   const { createPosOrder } = await import('../src/lib/staff-pos-write')
-  for (const customer of [{}, { customerName: '  Customer  ' }, { customerPhone: '  01012345678  ' }, { customerName: 'Customer', customerPhone: '01012345678' }]) {
+  for (const customer of [{}, { customerName: '  Customer  ' }, { customerPhone: '  01012345678  ' }, { customerName: 'Customer', customerPhone: '01012345678', notes: '  No sugar  ' }]) {
     await assert.rejects(createPosOrder(session, { orderType: 'dine_in', tableId: '1', items: [{ productId: '11', qty: 1 }], ...customer }), error => error === stop)
     assert.equal(written.customerName, customer.customerName?.trim() ?? null)
     assert.equal(written.customerPhone, customer.customerPhone?.trim() ?? null)
+    assert.equal(written.notes, customer.notes?.trim() ?? null)
     assert.equal(written.responsibleWaiterId, session.id)
     assert.equal(written.total, '100.00')
   }

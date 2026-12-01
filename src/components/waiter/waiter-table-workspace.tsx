@@ -75,7 +75,8 @@ export function WaiterTableWorkspace({ workspace, table, invoices = [] }: { work
   const [assignedWaiterId, setAssignedWaiterId] = useState('')
   const [customerName, setCustomerName] = useState('')
   const [customerPhone, setCustomerPhone] = useState('')
-  useEffect(() => { setCustomerName(''); setCustomerPhone('') }, [table.id])
+  const [orderNote, setOrderNote] = useState('')
+  useEffect(() => { setCustomerName(''); setCustomerPhone(''); setOrderNote('') }, [table.id])
   const [invoiceModalOpen, setInvoiceModalOpen] = useState(false)
   const [posModalOpen, setPosModalOpen] = useState(false)
   const inFlight = useRef(false)
@@ -340,6 +341,7 @@ export function WaiterTableWorkspace({ workspace, table, invoices = [] }: { work
         <div className="flex-1 min-w-0 order-1">
           {tab === 'order' && order && <section className="space-y-3">
           <h2 className="font-bold">الأصناف في الطلب {order.number}</h2>
+          {order.orderNotes && <p className="whitespace-pre-wrap break-words text-sm">ملاحظة الطلب: {order.orderNotes}</p>}
           {order.items.length === 0 && <p className="text-muted-foreground">لا توجد أصناف بعد.</p>}
           {order.items.map((item) => (
             <Card key={item.id} className="hover:border-primary/50 transition-border">
@@ -599,6 +601,10 @@ export function WaiterTableWorkspace({ workspace, table, invoices = [] }: { work
                 <legend className="mb-2 text-sm font-medium">بيانات العميل (اختيارية)</legend>
                 <label className="space-y-1 text-sm"><span>اسم العميل (اختياري)</span><Input value={customerName} onChange={event => setCustomerName(event.target.value)} autoComplete="name" maxLength={60} /></label>
                 <label className="space-y-1 text-sm"><span>رقم الموبايل (اختياري)</span><Input type="tel" inputMode="tel" autoComplete="tel" dir="ltr" value={customerPhone} onChange={event => setCustomerPhone(event.target.value)} maxLength={30} /></label>
+                <label className="space-y-1 text-sm sm:col-span-2">
+                  <span>ملاحظة الطلب (اختياري)</span>
+                  <textarea className="block w-full rounded-lg border border-border bg-background p-2 text-foreground" rows={2} maxLength={2000} value={orderNote} onChange={event => setOrderNote(event.target.value)} />
+                </label>
               </fieldset> : null}
               {Object.keys(cartItems).length === 0 ? (
                 <p className="text-center text-[#F6EFE5]/60 py-8">السلة فارغة.</p>
@@ -648,7 +654,11 @@ export function WaiterTableWorkspace({ workspace, table, invoices = [] }: { work
               <Button className="bg-[#C99B68] text-[#17120F] hover:bg-[#d4a976]" disabled={Object.keys(cartItems).length === 0 || busy || !canManage || !canAppend || (requiresWaiterAssignment && !assignedWaiterId)} onClick={async () => {
                 const items = Object.values(cartItems).map(line => ({ productId: line.productId, variantId: line.variantId, modifierSelections: Object.entries(line.modifierSelections).map(([groupId, valueIds]) => ({ groupId, valueIds })), qty: line.qty, note: line.note }))
                 const target = order?.id
-                const customer = target ? {} : { customerName: customerName.trim() || undefined, customerPhone: customerPhone.trim() || undefined }
+                const customer = target ? {} : {
+                  customerName: customerName.trim() || undefined,
+                  customerPhone: customerPhone.trim() || undefined,
+                  notes: orderNote.trim() || undefined,
+                }
                 const fingerprint = JSON.stringify({ tableId: table.id, orderId: target ?? null, items, responsibleWaiterId: target ? null : (assignedWaiterId || null), ...customer })
                 if (!attempt.current || attempt.current.fingerprint !== fingerprint) attempt.current = { fingerprint, key: crypto.randomUUID() }
                 const requestKey = attempt.current.key
@@ -670,6 +680,7 @@ export function WaiterTableWorkspace({ workspace, table, invoices = [] }: { work
                   setAssignedWaiterId('')
                   setCustomerName('')
                   setCustomerPhone('')
+                  setOrderNote('')
                 })
               }}>
                 {busy ? 'جارٍ الإرسال…' : order ? 'إضافة السلة للطلب' : 'تأكيد الطلب وإرساله للمطبخ'}

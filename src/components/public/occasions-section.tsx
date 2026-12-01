@@ -1,5 +1,6 @@
 
 import { PublicIcon } from '@/components/public/public-icon'
+import { CustomerContactForm } from '@/components/customer-contact-form'
 
 import Image from 'next/image'
 export default function OccasionsSection() {
@@ -46,10 +47,10 @@ export default function OccasionsSection() {
             </p>
           </div>
           <a
-            href="#contact"
+            href="#occasion-booking"
             className="inline-flex items-center gap-2 px-6 py-3 rounded-full bg-[#241B17] text-[#FFFCF8] text-sm font-md font-semibold hover:bg-[#B98757] hover:text-[#241B17] transition-all duration-300 shadow-md font-sans"
           >
-            <span>تواصل معنا لحجز مناسبتك</span>
+            <span>احجز مناسبتك</span>
             <PublicIcon symbol={'calendar_today'} className="text-[18px]" />
           </a>
         </div>
@@ -75,6 +76,10 @@ export default function OccasionsSection() {
               </div>
             </div>
           ))}
+        </div>
+        <div id="occasion-booking" className="mx-auto mt-10 max-w-2xl scroll-mt-28 rounded-xl bg-card p-4 text-card-foreground sm:p-6">
+          <h3 className="mb-4 text-xl font-bold">طلب حجز مناسبة</h3>
+          <CustomerContactForm booking />
         </div>
       </div>
     </section>

@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Icon } from '@/components/ui/icon'
+import { EmployeePasswordInput } from '@/components/staff/employee-password-input'
 import { formatRelative } from '@/lib/format'
 import type { StaffDirectory } from '@/lib/staff-directory'
 import { EmployeeDetailPanel, type EmployeeDetail } from '@/components/staff/employee-management-board'
@@ -324,14 +325,8 @@ export function StaffBoard({ directory }: { directory: StaffDirectory }) {
                 <span className="text-muted-foreground">اسم المستخدم</span>
                 <Input value={username} onChange={(e) => setUsername(e.target.value)} dir="ltr" autoComplete="username" placeholder="ahmed.saleh" />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
-                <span className="text-muted-foreground">كلمة المرور</span>
-                <Input value={permanentPassword} type="password" autoComplete="new-password" onChange={(e) => setPermanentPassword(e.target.value)} />
-              </label>
-              <label className="flex flex-col gap-1.5 text-sm">
-                <span className="text-muted-foreground">تأكيد كلمة المرور</span>
-                <Input value={confirmPassword} type="password" autoComplete="new-password" onChange={(e) => setConfirmPassword(e.target.value)} />
-              </label>
+              <EmployeePasswordInput label="كلمة المرور" value={permanentPassword} onChange={setPermanentPassword} />
+              <EmployeePasswordInput label="تأكيد كلمة المرور" value={confirmPassword} onChange={setConfirmPassword} />
               <label className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground">الدور</span>
                 <select

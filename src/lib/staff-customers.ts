@@ -1,57 +1,61 @@
 import { prisma } from '@/lib/prisma'
 import { ROLE } from '@/lib/authz'
+import { normalizeCustomerPhone } from '@/lib/customer-contact'
 import type { StaffSession } from '@/lib/session'
 
-/**
- * Customers — derived from real order history (no registered-customers
- * table in v1; QR orders carry customerName only). Branch-scoped.
- * Server-only.
- */
-export interface CustomerRow {
+interface CustomerRow {
   name: string
   phone: string | null
   ordersCount: number
   totalSpent: number
-  lastOrderAt: string
+  lastOrderAt: Date | null
 }
 
 export async function getStaffCustomers(session: StaffSession): Promise<CustomerRow[]> {
-  const branchScope =
-    session.role === ROLE.OWNER ? {} : { branchId: BigInt(session.branchId as string) }
+  const isOwner = session.role === ROLE.OWNER
+  if (!isOwner && !session.branchId) return []
+  const branchScope = isOwner ? {} : { branchId: BigInt(session.branchId!) }
 
-  const groups = await prisma.order.groupBy({
-    by: ['customerName'],
-    where: { ...branchScope, customerName: { not: null } },
-    _count: { customerName: true },
-    _sum: { total: true },
-    _max: { createdAt: true },
-  })
+  const [groups, manualCustomers] = await Promise.all([
+    prisma.order.groupBy({
+      by: ['customerName', 'customerPhone'],
+      where: { ...branchScope, customerName: { not: null } },
+      _count: { customerName: true },
+      _sum: { total: true },
+      _max: { createdAt: true },
+    }),
+    isOwner ? prisma.manualCustomer.findMany({ select: { name: true, phone: true } }) : [],
+  ])
 
-  const names = groups.flatMap((group) => group.customerName?.trim() ? [group.customerName.trim()] : [])
-  const recentOrders = names.length
-    ? await prisma.order.findMany({
-      where: { ...branchScope, customerName: { in: names }, customerPhone: { not: null } },
-      select: { customerName: true, customerPhone: true, createdAt: true },
-      orderBy: { createdAt: 'desc' },
-    })
-    : []
-  const phoneByName = new Map<string, string>()
-  for (const order of recentOrders) {
-    const name = order.customerName?.trim()
-    const phone = order.customerPhone?.trim()
-    if (name && phone && !phoneByName.has(name)) phoneByName.set(name, phone)
+  const rows = new Map<string, CustomerRow>()
+  const phonesByName = new Map<string, Set<string>>()
+  for (const contact of [...manualCustomers, ...groups.map(group => ({ name: group.customerName, phone: group.customerPhone }))]) {
+    const name = contact.name?.trim()
+    const phone = normalizeCustomerPhone(contact.phone ?? '')
+    if (!name || !phone) continue
+    const phones = phonesByName.get(name) ?? new Set<string>()
+    phones.add(phone)
+    phonesByName.set(name, phones)
   }
 
-  const rows = groups
-    .filter((g) => g.customerName && g.customerName.trim().length > 0)
-    .map((g) => ({
-      name: g.customerName!.trim(),
-      phone: phoneByName.get(g.customerName!.trim()) ?? null,
-      ordersCount: g._count.customerName ?? 0,
-      totalSpent: Number(g._sum.total ?? 0),
-      lastOrderAt: g._max.createdAt!.toISOString(),
-    }))
+  for (const contact of manualCustomers) {
+    rows.set(JSON.stringify([contact.name, contact.phone]), { ...contact, ordersCount: 0, totalSpent: 0, lastOrderAt: null })
+  }
 
-  rows.sort((a, b) => b.ordersCount - a.ordersCount)
-  return rows.slice(0, 100)
+  for (const group of groups) {
+    const name = group.customerName?.trim()
+    if (!name) continue
+    const knownPhones = phonesByName.get(name)
+    const inferredPhone = knownPhones?.size === 1 ? [...knownPhones][0] : null
+    const phone = normalizeCustomerPhone(group.customerPhone ?? '') || inferredPhone
+    const key = JSON.stringify([name, phone])
+    const row = rows.get(key) ?? { name, phone, ordersCount: 0, totalSpent: 0, lastOrderAt: null }
+    row.ordersCount += group._count.customerName
+    row.totalSpent += Number(group._sum.total ?? 0)
+    const lastOrderAt = group._max.createdAt
+    if (lastOrderAt && (!row.lastOrderAt || lastOrderAt > row.lastOrderAt)) row.lastOrderAt = lastOrderAt
+    rows.set(key, row)
+  }
+
+  return [...rows.values()].sort((a, b) => b.ordersCount - a.ordersCount || a.name.localeCompare(b.name, 'ar'))
 }
