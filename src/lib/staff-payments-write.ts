@@ -1,3 +1,4 @@
+import { reserveOrderInventory, consumeOrderReservations, StockError } from '@/lib/staff-inventory-engine'
 import { Prisma } from '@prisma/client'
 import { z } from 'zod'
 import { createHash } from 'node:crypto'
@@ -54,8 +55,56 @@ export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   card_pos: 'بطاقة نقطة بيع',
 }
 
+/** Called inside collection after locking the shift and order. Only explicit
+ * physical handover may serve a tracked dine-in ticket. Prepaid kitchen work
+ * keeps its reservation until the ordinary serving endpoint is called. */
+async function settleInventory(tx: Prisma.TransactionClient, id: bigint, session: StaffSession, servedVersion?: string) {
+  const order = await tx.order.findUniqueOrThrow({ where: { id }, select: {
+    source: true, status: true, orderType: true, orderNumber: true, branchId: true, updatedAt: true,
+    sentToKitchenAt: true, qrApprovedAt: true,
+  } })
+  if (!staffCanAccessBranch(session, order.branchId)) throw new PaymentError('غير مصرح', 403)
+  if (order.status === 'served') return
+  const takeaway = order.orderType === 'takeaway'
+  const direct = order.source === 'pos' && order.status === 'new' && !order.sentToKitchenAt
+  try {
+    if (!order.sentToKitchenAt) {
+      // Check and reserve the locked ticket snapshot. Any rejection rolls back the hold.
+      if (!await reserveOrderInventory(tx, id, true)) return
+      if (!direct) throw new PaymentError('اعتمد الطلب وأرسله للمطبخ قبل التحصيل.', 409)
+      if (takeaway) {
+        await tx.order.update({ where: { id }, data: { sentToKitchenAt: new Date() } })
+        await notifyRole(tx, ROLE.KITCHEN, order.branchId, {
+          type: 'order.sent_to_kitchen', title: `طلب جديد للمطبخ: ${order.orderNumber}`, orderId: id,
+        })
+        return
+      }
+    } else {
+      const held = await tx.inventoryReservation.count({ where: { orderItem: { orderId: id }, status: 'active' } })
+      if (!held && !await tx.orderItem.count({ where: { orderId: id, isVoided: false, inventoryTrackedAtDispatch: true } })) return
+      if (takeaway || (order.source === 'qr' && order.qrApprovedAt)) return
+      if (order.status !== 'ready') throw new PaymentError('الطلب محجوز للمطبخ. أكمل التحضير والتقديم قبل التحصيل.', 409)
+    }
+    if (session.role !== ROLE.CASHIER || !servedVersion)
+      throw new PaymentError('أكّد تقديم الطلب للعميل أولًا أو استخدم التحصيل مع تأكيد التقديم بعد التسليم الفعلي.', 409)
+    if (servedVersion !== order.updatedAt.toISOString()) throw new PaymentError('تغيّر الطلب. راجع الفاتورة قبل التقديم.', 409)
+    if (direct) {
+      await tx.$executeRaw`UPDATE order_items SET prepared_quantity = quantity WHERE order_id = ${id} AND is_voided = false`
+    }
+    await consumeOrderReservations(tx, id, session.id, 'consumption')
+    await tx.order.update({ where: { id }, data: { status: 'served', servedAt: new Date() } })
+    await tx.orderStatusHistory.create({ data: { orderId: id, fromStatus: order.status, toStatus: 'served', changedById: session.id } })
+    await tx.auditLog.create({ data: { branchId: order.branchId, userId: session.id, entityType: 'order', entityId: id,
+      action: 'order.handover', newValues: { direct, servedVersion, status: 'served' } } })
+  } catch (error) {
+    if (error instanceof StockError) throw new PaymentError(error.message, error.status)
+    throw error
+  }
+}
+
 /** Input contract shared by the payment API and regression tests. */
 export const paymentCollectionSchema = z.object({
+  servedVersion: z.string().datetime().optional(),
   method: z.enum(PAYMENT_METHODS, {
     errorMap: () => ({ message: 'طريقة الدفع غير صالحة' }),
   }),
@@ -124,7 +173,7 @@ export async function finalizeOrderPayment(
   if (!staffCanAccessBranch(session, order.branchId)) throw new PaymentError('غير مصرح', 403)
 
   const collectionKey = parsed.data.idempotencyKey
-  const collectionFingerprint = createHash('sha256').update(JSON.stringify({ orderId: orderIdRaw, method, received: parsed.data.received ?? null })).digest('hex')
+  const collectionFingerprint = createHash('sha256').update(JSON.stringify({ orderId: orderIdRaw, method, servedVersion: parsed.data.servedVersion, received: parsed.data.received ?? null })).digest('hex')
   if (collectionKey) {
     const prior = await prisma.financialOperation.findUnique({ where: { branchId_actorId_operationType_idempotencyKey: { branchId: order.branchId, actorId: session.id, operationType: 'payment_collection', idempotencyKey: collectionKey } } })
     if (prior) { if (prior.fingerprint !== collectionFingerprint) throw new PaymentError('Idempotency key was reused with a different request', 409); return prior.result as unknown as PaymentResult }
@@ -170,6 +219,7 @@ export async function finalizeOrderPayment(
     }
     const change = method === 'cash' ? round2(received - outstanding) : 0
 
+    if (locked[0].status !== 'served') await settleInventory(tx, order.id, session, parsed.data.servedVersion)
     const payment = await tx.payment.create({
       data: {
         orderId: order.id,
@@ -263,7 +313,7 @@ export async function confirmElectronicPayment(
   if (!staffCanAccessBranch(session, order.branchId)) throw new PaymentError('غير مصرح', 403)
 
   const collectionKey = parsed.data.idempotencyKey
-  const collectionFingerprint = createHash('sha256').update(JSON.stringify({ orderId: orderIdRaw, method, externalTransactionReference })).digest('hex')
+  const collectionFingerprint = createHash('sha256').update(JSON.stringify({ orderId: orderIdRaw, method, servedVersion: parsed.data.servedVersion, externalTransactionReference })).digest('hex')
   if (collectionKey) {
     const prior = await prisma.financialOperation.findUnique({ where: { branchId_actorId_operationType_idempotencyKey: { branchId: order.branchId, actorId: session.id, operationType: 'payment_confirm_electronic', idempotencyKey: collectionKey } } })
     if (prior) { if (prior.fingerprint !== collectionFingerprint) throw new PaymentError('مفتاح العملية استُخدم لطلب مختلف', 409); return prior.result as unknown as PaymentResult }
@@ -307,6 +357,7 @@ export async function confirmElectronicPayment(
     const outstanding = round2(total - paid)
     if (outstanding <= 0) throw new PaymentError('الطلب مدفوع بالفعل', 409)
 
+    if (locked[0].status !== 'served') await settleInventory(tx, order.id, session, parsed.data.servedVersion)
     const payment = await tx.payment.create({
       data: {
         orderId: order.id,

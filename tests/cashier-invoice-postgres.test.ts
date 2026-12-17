@@ -151,6 +151,10 @@ test('cashier order and invoice PostgreSQL contracts', { skip: !safe }, async (t
           { branchId, inventoryItemId, orderItemId: untouched.id, quantity: 2 },
         ],
       })
+      const prior = await prisma.wasteEvent.create({
+        data: { branchId, orderItemId: o.items[0].id, quantity: 1, cause: 'prepared_cancellation',
+          reason: 'Earlier reduction', costTotal: '7.50', recordedById: cashier.id },
+      })
       const races = await Promise.allSettled([cancel(o.id), cancel(o.id)])
       assert.equal(races.filter((x) => x.status === 'fulfilled').length, 1)
       assert.equal(
@@ -163,6 +167,10 @@ test('cashier order and invoice PostgreSQL contracts', { skip: !safe }, async (t
         'released',
       )
       assert.equal((await reportDetail(cashier, String(o.id))).waste, '1.25')
+      const report = await invoiceReport(cashier, new URLSearchParams('report=cancelled&number=' + o.orderNumber))
+      assert.equal(report.summary['تكلفة الهالك'], '1.25')
+      assert.equal(report.analysis.find(g => g.group === 'سبب الإلغاء')?.waste, '1.25')
+      assert.equal((await prisma.wasteEvent.findUniqueOrThrow({ where: { id: prior.id } })).costTotal.toFixed(2), '7.50')
     },
   )
   await t.test('unassigned cancellation, pending and partial payments and competing checkout', async () => {
@@ -195,6 +203,9 @@ test('cashier order and invoice PostgreSQL contracts', { skip: !safe }, async (t
     const ended = await employee('cashier', true, false)
     const kitchen = await employee('kitchen')
     const o = await create('new')
+    const suspended = await employee('waiter')
+    await prisma.employeeProfile.create({ data: { userId: suspended.id, branchId, employmentStatus: 'inactive' } })
+    await assert.rejects(change(o, suspended), { status: 409 })
     for (const actor of [inactiveCashier, ended, kitchen]) {
       await assert.rejects(change(o, b, actor))
       await assert.rejects(transitionOrderStatus(actor, String(o.id), 'cancelled', 'طلب مكرر'))
@@ -257,6 +268,9 @@ test('cashier order and invoice PostgreSQL contracts', { skip: !safe }, async (t
       const first = await query(),
         last = await query('&page=2'),
         all = await query('&format=xlsx')
+      assert.equal(first.analysis.find(g => g.group === 'الدفع')?.collected, '23200.00')
+      assert.equal(first.rows[0].itemDiscount, '0.00')
+      assert.equal(first.rows[0].invoiceDiscount, '100.00')
       assert.equal(first.rows.length, 25)
       assert.equal(last.rows.length, 2)
       assert.equal(all.rows.length, 27)

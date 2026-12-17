@@ -1,3 +1,4 @@
+import { checkOrderInventory, StockError } from '@/lib/staff-inventory-engine'
 import { calculateSnapshotTax } from '@/lib/invoice-tax'
 import { createHash, randomBytes } from 'node:crypto'
 import { prisma } from '@/lib/prisma'
@@ -249,6 +250,13 @@ export async function createPosOrder(session: StaffSession, input: unknown, idem
     }
     if (session.role === ROLE.WAITER && reservationId) {
       await finalizeReservationTx(tx, reservationId, order.id)
+    }
+
+    try {
+      await checkOrderInventory(tx, order.id, branchId)
+    } catch (error) {
+      if (error instanceof StockError) throw new PosError(error.message, error.status)
+      throw error
     }
 
     // Ring the branch's waiters — a new POS order needs their attention (or, if

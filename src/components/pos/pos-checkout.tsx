@@ -406,12 +406,15 @@ export function PosCheckout({
         const payment = await paymentResponse.json().catch(() => ({}))
         if (!paymentResponse.ok) throw new Error(payment.error ?? 'فشل تحصيل طلب التيك أواي؛ لم يُرسل للمطبخ')
         if (payment.invoice) setReceipt({ invoice: payment.invoice as InvoiceRow, request: receiptRequest(payment.invoice.id, 'payment', catalog.draftScope.userId) })
-        const dispatchResponse = await fetch(`/api/staff/orders/${data.id}/send`, { method: 'POST' })
-        const dispatch = await dispatchResponse.json().catch(() => ({}))
-        if (!dispatchResponse.ok) {
-          setDispatchRetry({ id: data.id, number: data.orderNumber })
-          setError(`تم الدفع بنجاح، لكن تعذر إرسال الطلب للمطبخ: ${dispatch.error ?? 'أعد المحاولة'}`)
-        } else setDispatchRetry(null)
+        if (payment.invoice?.sentToKitchen) setDispatchRetry(null)
+        else {
+          const dispatchResponse = await fetch(`/api/staff/orders/${data.id}/send`, { method: 'POST' })
+          const dispatch = await dispatchResponse.json().catch(() => ({}))
+          if (!dispatchResponse.ok) {
+            setDispatchRetry({ id: data.id, number: data.orderNumber })
+            setError(`تم الدفع بنجاح، لكن تعذر إرسال الطلب للمطبخ: ${dispatch.error ?? 'أعد المحاولة'}`)
+          } else setDispatchRetry(null)
+        }
         paymentKey.current = null
       }
       if (!isWaiter) setPlaced({ orderNumber: data.orderNumber, total: data.total })

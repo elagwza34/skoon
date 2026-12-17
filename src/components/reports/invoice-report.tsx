@@ -75,6 +75,7 @@ export function HistoricalDetails({ id, row }: { id?: string; row?: ReportRow })
         ))}
       </div>
       <h3 className="font-bold">تفاصيل الخصومات</h3>
+      <p>خصومات الأصناف {data.itemDiscount ?? missing} · خصم الفاتورة {data.invoiceDiscount ?? missing}</p>
       {data.discounts.map((d, n) => (
         <p key={n}>
           {d.scope} · {d.type} {d.value}
@@ -125,18 +126,18 @@ function Distribution({ report, label }: { report: InvoiceReport; label: string 
       <h3 className="font-bold">{label === 'التاريخ' ? 'الاتجاه اليومي للخصم والمبيعات' : label}</h3>
       {groups.map((g) => (
         <div key={g.key} className="text-xs">
-          {g.key} · الخصم {g.amount}
-          <meter aria-label="الخصم" className="block w-full" max={high} value={Number(g.amount)} />
+          {g.key} · الخصم {g.amount ?? missing}
+          {g.amount !== null && <meter aria-label="الخصم" className="block w-full" max={high} value={Number(g.amount)} />}
           {label === 'التاريخ' && (
             <>
-              قبل الخصم {g.gross} · بعد الخصم {g.net}
+              قبل الخصم {g.gross} · بعد الخصم {g.net ?? missing}
               <progress aria-label="قبل الخصم" className="block w-full" max={high} value={Number(g.gross)} />
-              <progress
+              {g.net !== null && <progress
                 aria-label="بعد الخصم"
                 className="block w-full"
                 max={Math.max(high, Number(g.net))}
                 value={Number(g.net)}
-              />
+              />}
             </>
           )}
         </div>

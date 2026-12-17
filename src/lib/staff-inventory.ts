@@ -37,7 +37,13 @@ export async function getStaffInventory(session: StaffSession): Promise<{ items:
   const branchScope =
     session.role === ROLE.OWNER ? {} : { branchId: BigInt(session.branchId as string) }
 
-  const [items, movements, reservations, batches] = await Promise.all([
+  const holds = prisma.inventoryReservation.groupBy({
+      by: ['inventoryItemId'],
+      where: { ...branchScope, status: 'active' },
+      _sum: { quantity: true, consumedQuantity: true, releasedQuantity: true },
+    })
+
+  const [items, movements, reservations, batches] = await prisma.$transaction([
     prisma.inventoryItem.findMany({
       where: { ...branchScope, deletedAt: null },
       orderBy: { name: 'asc' },
@@ -52,13 +58,9 @@ export async function getStaffInventory(session: StaffSession): Promise<{ items:
         inventoryItem: { select: { name: true } },
       },
     }),
-    prisma.inventoryReservation.groupBy({
-      by: ['inventoryItemId'],
-      where: { ...branchScope, status: 'active' },
-      _sum: { quantity: true, consumedQuantity: true, releasedQuantity: true },
-    }),
+    holds,
     prisma.inventoryBatch.findMany({ where: { ...branchScope, remainingQuantity: { gt: 0 } }, orderBy: [{ expiresAt: 'asc' }, { receivedAt: 'asc' }], take: 200, select: { id: true, remainingQuantity: true, remainingCostQuantity: true, unitCost: true, expiresAt: true, receivedAt: true, supplierReference: true, inventoryItem: { select: { name: true } } } }),
-  ])
+  ], { isolationLevel: 'RepeatableRead' })
 
   const reservedByItem = new Map(reservations.map((r) => [r.inventoryItemId.toString(),
     Number(r._sum.quantity ?? 0) - Number(r._sum.consumedQuantity ?? 0) - Number(r._sum.releasedQuantity ?? 0),

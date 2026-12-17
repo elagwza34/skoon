@@ -427,6 +427,13 @@ export async function editWaiterOrder(session: StaffSession, orderIdRaw: string,
   })
 }
 
+export async function lockEmployment(tx: import('@prisma/client').Prisma.TransactionClient, userId: string) {
+  const [profile] = await tx.$queryRaw<{ active: boolean }[]>`
+    SELECT (employment_status = 'active' AND archived_at IS NULL) AS active
+    FROM employee_profiles WHERE user_id = ${userId}::uuid FOR SHARE`
+  return !profile || profile.active
+}
+
 /** Keep the cashier's authorization valid through the order mutation. */
 export async function lockCashierAccount(tx: import('@prisma/client').Prisma.TransactionClient, session: StaffSession, branchId: bigint) {
   const rows = await tx.$queryRaw<{ id: string }[]>`
@@ -435,8 +442,7 @@ export async function lockCashierAccount(tx: import('@prisma/client').Prisma.Tra
       AND u.branch_id = ${branchId} AND r.slug = 'cashier'
     FOR SHARE OF u`
   if (!rows.length) throw new OrderError('الحساب غير متاح', 403)
-  const profile = await tx.employeeProfile.findUnique({ where: { userId: session.id }, select: { employmentStatus: true, archivedAt: true } })
-  if (profile && (profile.employmentStatus !== 'active' || profile.archivedAt)) throw new OrderError('الحساب غير متاح',403)
+  if (!await lockEmployment(tx, session.id)) throw new OrderError('الحساب غير متاح', 403)
 }
 
 /** Call with the order row locked. Debt assignments do not post a payment. */
@@ -524,6 +530,7 @@ export async function transitionOrderStatus(
     if (to === 'preparing' || to === 'ready') requireKitchenDispatch(locked)
     if (to === 'cancelled' && session.role === ROLE.WAITER && locked.responsible_waiter_id !== session.id && !hasPermission(session.permissions, 'orders.cancel')) throw new OrderError('Order responsibility changed; refresh and retry', 409)
 
+    let cancellationWasteIds: string[] = []
     // Inventory is deliberately not consumed at acceptance/ready. Preparation
     // attribution starts when the kitchen accepts; service converts the held
     // reservation to immutable consumption. A prepared cancellation becomes
@@ -536,7 +543,7 @@ export async function transitionOrderStatus(
         UPDATE order_items
         SET prepared_quantity = quantity,
             preparation_started_at = COALESCE(preparation_started_at, ${new Date()}),
-            preparation_started_by_id = COALESCE(preparation_started_by_id, ${session.id})
+            preparation_started_by = COALESCE(preparation_started_by, ${session.id}::uuid)
         WHERE order_id = ${order.id} AND is_voided = false
       `
       if (to === 'served') await consumeOrderReservations(tx, order.id, session.id, 'consumption')
@@ -549,7 +556,7 @@ export async function transitionOrderStatus(
           orderItemId: line.id,
           quantity: (line.preparedQuantity || line.quantity) - line.servedQuantity,
         })).filter(line => line.quantity > 0)
-        if (waste.length) await consumeOrderReservations(tx, order.id, session.id, 'waste', reason.data, waste)
+        if (waste.length) cancellationWasteIds = await consumeOrderReservations(tx, order.id, session.id, 'waste', reason.data, waste)
         await releaseOrderReservations(tx, order.id)
       }
     } catch (error) {
@@ -579,7 +586,7 @@ export async function transitionOrderStatus(
       } })
       const evidence = JSON.parse(JSON.stringify(snapshot, (_, v) => typeof v === 'bigint' ? String(v) : v))
       await tx.auditLog.create({ data: { userId: session.id, branchId: order.branchId, action: 'order.cancel', entityType: 'order', entityId: order.id,
-        newValues: { ...evidence, reason: reason.data, previousStatus: current, paymentStatus: locked.payment_status,
+        newValues: { ...evidence, cancellationWasteIds, reason: reason.data, previousStatus: current, paymentStatus: locked.payment_status,
           waiterId: locked.responsible_waiter_id, shiftId: activeShift?.id.toString() ?? null } } })
     }
     // Notify the staff who must act on the NEW status (same tx — atomic).

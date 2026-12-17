@@ -19,6 +19,8 @@ import { createHash } from 'node:crypto'
 export class InvoiceError extends Error { constructor(message: string, readonly status = 400) { super(message); this.name = 'InvoiceError' } }
 
 export type InvoiceRow = {
+  canConfirmService?: boolean
+  sentToKitchen?: boolean
   managerCancellation?: boolean; updatedAt?: string; waiterId?: string | null; waiter?: string | null; replacements?: { id: string; name: string }[]
   discountKnown?: boolean
   id: string; number: string; createdAt: string; branch: string; branchId?: string; table: string; creator: string | null; cashier: string | null
@@ -84,16 +86,29 @@ export async function getCashierInvoices(session: StaffSession, range: { openOnl
     select: { id: true, name: true }, orderBy: { name: 'asc' },
   }) : undefined
   const orders = await prisma.order.findMany({ where: { ...scope, ...(range.openOnly ? { status: { not: 'cancelled' }, paymentStatus: { in: ['unpaid', 'partial'] } } : {}), ...(range.orderId ? { id: range.orderId } : {}), ...(createdAt ? { createdAt } : {}) }, orderBy: { createdAt: 'desc' }, ...(range.orderId ? { take: 1 } : {}),
-      select: { id: true, branchId: true, orderNumber: true, updatedAt: true, responsibleWaiterId: true, responsibleWaiter: { select: { name: true } }, createdAt: true, cancelledAt: true, cancelReason: true, status: true, paymentStatus: true, orderType: true, notes: true, discountType: true, discountValue: true, itemsSubtotal: true, itemDiscountAmount: true, discountEligibleBase: true, discountAmount: true, taxAmount: true, total: true,
+      select: { id: true, branchId: true, orderNumber: true, source: true, sentToKitchenAt: true, updatedAt: true, responsibleWaiterId: true, responsibleWaiter: { select: { name: true } }, createdAt: true, cancelledAt: true, cancelReason: true, status: true, paymentStatus: true, orderType: true, notes: true, discountType: true, discountValue: true, itemsSubtotal: true, itemDiscountAmount: true, discountEligibleBase: true, discountAmount: true, taxAmount: true, total: true,
         branch: { select: { name: true } }, cafeTable: { select: { number: true } }, createdBy: { select: { name: true } },
         isArchived: true,
-        items: { where: { isVoided: false }, orderBy: { id: 'asc' }, select: { id: true, productId: true, productVariantId: true, productName: true, quantity: true, unitPrice: true, lineTotal: true, discountType: true, discountValue: true, discountAmount: true, eligibleForInvoiceDiscount: true, notes: true, updatedAt: true, preparedQuantity: true, servedQuantity: true, optionsSnapshot: true, productVariantSnapshot: true, productVariant: { select: { values: { select: { value: { select: { label: true, attribute: { select: { sortOrder: true } } } } } } } } } },
+        items: { where: { isVoided: false }, orderBy: { id: 'asc' }, select: { id: true, productId: true, productVariantId: true, productName: true, quantity: true, unitPrice: true, lineTotal: true, discountType: true, discountValue: true, discountAmount: true, eligibleForInvoiceDiscount: true, notes: true, updatedAt: true, preparedQuantity: true, servedQuantity: true, optionsSnapshot: true, productVariantSnapshot: true,
+          inventoryTrackedAtDispatch: true,
+          product: { select: { inventoryItemId: true, recipes: { where: { isActive: true, deletedAt: null }, select: { id: true } } } },
+          productVariant: { select: { inventoryMappings: { take: 1, select: { inventoryItemId: true } }, values: { select: { value: { select: { label: true, attribute: { select: { sortOrder: true } } } } } } } } } },
       payments: { where: { status: 'completed' }, orderBy: { id: 'asc' }, select: { id: true, method: true, amount: true, createdAt: true, paidBy: { select: { name: true } } } },
     },
   })
+  const extras = session.role === ROLE.CASHIER ? orders.flatMap(order => order.items.flatMap(line => selectedModifierIds(line.optionsSnapshot))) : []
+  const trackedExtras = new Set(extras.length ? (await prisma.modifierInventoryMapping.findMany({
+    where: { optionId: { in: [...new Set(extras)] } }, select: { optionId: true },
+  })).map(row => row.optionId) : [])
   return orders.map((o) => {
     const paid = o.payments.reduce((sum, p) => sum.plus(p.amount), o.total.minus(o.total))
-    return { id: o.id.toString(), managerCancellation: session.role === ROLE.MANAGER && ['new','preparing'].includes(o.status) && o.paymentStatus === 'unpaid' && !o.payments.length, updatedAt: o.updatedAt.toISOString(), waiterId: o.responsibleWaiterId, waiter: o.responsibleWaiter?.name, replacements: o.paymentStatus === 'unpaid' && !o.payments.length ? replacements : undefined,
+    return { id: o.id.toString(),
+      sentToKitchen: !!o.sentToKitchenAt,
+      canConfirmService: session.role === ROLE.CASHIER && o.orderType === 'dine_in' && o.paymentStatus !== 'paid' &&
+        o.items.some(line => line.inventoryTrackedAtDispatch ?? Boolean(line.product.inventoryItemId || line.product.recipes.length ||
+          line.productVariant?.inventoryMappings.length || selectedModifierIds(line.optionsSnapshot).some(id => trackedExtras.has(id)))) &&
+        ((o.source === 'pos' && o.status === 'new' && !o.sentToKitchenAt) || (o.status === 'ready' && !!o.sentToKitchenAt)),
+      managerCancellation: session.role === ROLE.MANAGER && ['new','preparing'].includes(o.status) && o.paymentStatus === 'unpaid' && !o.payments.length, updatedAt: o.updatedAt.toISOString(), waiterId: o.responsibleWaiterId, waiter: o.responsibleWaiter?.name, replacements: o.paymentStatus === 'unpaid' && !o.payments.length ? replacements : undefined,
       discountKnown: o.itemsSubtotal.minus(o.discountAmount).plus(o.taxAmount).equals(o.total) && o.discountAmount.gte(o.itemDiscountAmount), number: o.orderNumber, createdAt: o.createdAt.toISOString(), branch: o.branch.name, branchId: o.branchId?.toString(), table: o.orderType === 'takeaway' ? 'تيك أواي' : o.cafeTable.number, creator: o.createdBy?.name ?? null, cashier: o.payments.length > 0 ? o.payments[o.payments.length - 1]?.paidBy?.name ?? null : null, orderType: o.orderType, notes: o.notes, discountType: o.discountType === 'percentage' || o.discountType === 'amount' ? o.discountType : null, discountValue: Number(o.discountValue).toFixed(2),
       status: o.status, paymentStatus: paid.gt(0) && paid.gte(o.total) ? 'paid' : o.paymentStatus, subtotal: Number(o.itemsSubtotal).toFixed(2), itemDiscount: Number(o.itemDiscountAmount).toFixed(2), discountEligibleBase: Number(o.discountEligibleBase).toFixed(2), discount: Number(o.discountAmount).toFixed(2), tax: Number(o.taxAmount).toFixed(2),     total: Number(o.total).toFixed(2), paid: paid.toFixed(2), remaining: paid.gte(o.total) ? '0.00' : o.total.minus(paid).toFixed(2), cancelledAt: o.cancelledAt?.toISOString() ?? null, cancelReason: o.cancelReason ?? null, isArchived: o.isArchived,
       items: o.items.map((i) => {

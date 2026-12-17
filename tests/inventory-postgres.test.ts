@@ -6,8 +6,10 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 
+const target = new URL(process.env.DATABASE_URL || 'http://invalid')
+const local = target.hostname === '127.0.0.1' && target.pathname === '/sokoon_invoice_test' && !target.search
 const safe = process.env.SKOON_TEST_DATABASE_AUTHORIZED === 'test-data-only'
-  && process.env.SKOON_TEST_DATABASE_PROJECT_REF === 'bkgxjutnfkslpgshufhb'
+  && (local || process.env.SKOON_TEST_DATABASE_PROJECT_REF === 'bkgxjutnfkslpgshufhb')
 const skip = safe ? false : 'Requires the explicitly authorised disposable Skoon test database; no fixtures were created.'
 
 test('inventory PostgreSQL: reservations, partial service, FEFO/FIFO and cleanup', { skip }, async () => {
@@ -76,13 +78,17 @@ test('inventory PostgreSQL: reservations, partial service, FEFO/FIFO and cleanup
     const physical = movements.flatMap((movement) => movement.allocations.filter((allocation) => allocation.allocationType === 'physical'))
     const costs = movements.flatMap((movement) => movement.allocations.filter((allocation) => allocation.allocationType === 'fifo_cost'))
     assert.equal(physical.length, 2); assert.equal(costs.length, 2)
-    const unprepared = await createPosOrder(waiterSession, { tableId: table.id.toString(), items: [{ productId: product.id.toString(), qty: 1 }, { productId: product.id.toString(), qty: 1 }] }, `inventory-${suffix}-release`)
+    // Served but unpaid tickets still occupy their table.
+    const nextTable = async () => String((await prisma.cafeTable.create({ data: {
+      branchId: branch.id, number: randomUUID().slice(0, 8), publicToken: randomUUID().replaceAll('-', '').slice(0, 16),
+    } })).id)
+    const unprepared = await createPosOrder(waiterSession, { tableId: await nextTable(), items: [{ productId: product.id.toString(), qty: 1 }, { productId: product.id.toString(), qty: 1 }] }, `inventory-${suffix}-release`)
     await sendOrderToKitchen(waiterSession, unprepared.id)
     const unpreparedLines = await prisma.orderItem.findMany({ where: { orderId: BigInt(unprepared.id) }, orderBy: { id: 'asc' } })
     await voidOpenOrderItem(waiterSession, unprepared.id, unpreparedLines[0].id.toString(), { reason: 'Added by mistake', idempotencyKey: `inventory-${suffix}-release-item` })
     assert.equal(await prisma.inventoryReservation.count({ where: { orderItemId: unpreparedLines[0].id, status: 'released' } }), 1)
     assert.equal(await prisma.inventoryTransaction.count({ where: { orderItemId: unpreparedLines[0].id } }), 0)
-    const prepared = await createPosOrder(waiterSession, { tableId: table.id.toString(), items: [{ productId: product.id.toString(), qty: 1 }, { productId: product.id.toString(), qty: 1 }] }, `inventory-${suffix}-waste`)
+    const prepared = await createPosOrder(waiterSession, { tableId: await nextTable(), items: [{ productId: product.id.toString(), qty: 1 }, { productId: product.id.toString(), qty: 1 }] }, `inventory-${suffix}-waste`)
     await sendOrderToKitchen(waiterSession, prepared.id)
     const preparedLines = await prisma.orderItem.findMany({ where: { orderId: BigInt(prepared.id) }, orderBy: { id: 'asc' } })
     await prepareOrderItems(kitchenSession, prepared.id, { mode: 'start', itemIds: [preparedLines[0].id.toString()] })
@@ -95,7 +101,7 @@ test('inventory PostgreSQL: reservations, partial service, FEFO/FIFO and cleanup
     assert.equal(Number((await prisma.inventoryItem.findUniqueOrThrow({ where: { id: item.id } })).currentStock), stockAfterWaste)
     await prisma.shift.updateMany({ where: { id: { in: [waiterShift.id, kitchenShift.id] } }, data: { status: 'closed', closedAt: new Date() } })
   } finally {
-    if (branchId) {
+    if (branchId && !local) {
       await prisma.financialOperation.deleteMany({ where: { branchId } }); await prisma.auditLog.deleteMany({ where: { branchId } }); await prisma.notification.deleteMany({ where: { order: { branchId } } })
       await prisma.order.deleteMany({ where: { branchId } }); await prisma.shift.deleteMany({ where: { branchId } })
       await prisma.product.deleteMany({ where: { branchId } }); await prisma.category.deleteMany({ where: { branchId } }); await prisma.cafeTable.deleteMany({ where: { branchId } })

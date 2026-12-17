@@ -7,7 +7,7 @@ import { staffCanAccessBranch, type StaffSession } from '@/lib/session'
 import { getOpenShift } from '@/lib/staff-shifts'
 import { notifyRole, notifyUser } from '@/lib/notifications'
 import { reserveOrderInventory, reserveOrderItemInventory, StockError } from '@/lib/staff-inventory-engine'
-import { OrderError, requireUnpaidOrder, lockCashierAccount, isOrderStatus } from '@/lib/staff-orders'
+import { OrderError, requireUnpaidOrder, lockCashierAccount, lockEmployment, isOrderStatus } from '@/lib/staff-orders'
 import { centsText, invoiceDiscountKind, invoiceDiscountValue, recalculateOpenOrderInvoice } from '@/lib/invoice-recalculation'
 
 const idSchema = z.string().regex(/^\d+$/)
@@ -284,8 +284,7 @@ export async function reassignOrderResponsibility(session: StaffSession, orderId
       throw new OrderError('تغير الطلب أو تم اختيار نفس الويتر، يرجى التحديث', 409)
     if (cashier) {
       await requireUnpaidOrder(tx, orderId, row.payment_status)
-      const profile = await tx.employeeProfile.findUnique({ where: { userId: inputData.waiterId }, select: { employmentStatus: true, archivedAt: true } })
-      if (profile && (profile.employmentStatus !== 'active' || profile.archivedAt)) throw new OrderError('حساب الويتر غير متاح', 409)
+      if (!await lockEmployment(tx, inputData.waiterId)) throw new OrderError('حساب الويتر غير متاح', 409)
     }
     if (!isOrderStatus(row.status) || row.status === 'cancelled' || (!cashier && row.status === 'served') || row.payment_status === 'paid') throw new OrderError('Terminal or paid orders cannot be reassigned', 409)
     await eligibleWaiter(tx, parsed.data.waiterId, row.branch_id)

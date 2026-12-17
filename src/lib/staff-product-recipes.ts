@@ -1,3 +1,4 @@
+import { nativeQuantity } from '@/lib/recipe-units'
 import type { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { canManageProductRecipe, productRecipeInput, recipeEntityId } from '@/lib/product-recipe-input'
@@ -84,19 +85,27 @@ export async function saveProductRecipe(session: StaffSession, id: string, input
   const parsed = productRecipeInput.safeParse(input)
   if (!parsed.success) throw new CatalogError('راجع المقادير. كميات المكونات موجبة وبحد أقصى 3 منازل عشرية، وكل مكوّن مرة واحدة. نسبة الهدر من 0 إلى 100.', 422)
   const data = parsed.data
-  if (data.mode === 'recipe' && data.ingredients.some(item => Number(item.quantity) / Number(data.yieldQuantity) * (1 + Number(item.wastePercent) / 100) < 0.001)) {
-    throw new CatalogError('كمية أحد المكونات لكل وحدة أقل من 0.001. استخدم وحدة مخزون أصغر أو راجع عدد الوحدات.', 422)
-  }
   return prisma.$transaction(async tx => {
     await tx.$queryRaw`SELECT id FROM products WHERE id = ${productId} FOR UPDATE`
     const product = await findProduct(tx, session, productId)
     const ids = 'ingredients' in data ? data.ingredients.map(item => BigInt(item.inventoryItemId))
       : data.mode === 'direct' ? [BigInt(data.inventoryItemId)] : []
-    if (ids.length) {
-      const active = await tx.inventoryItem.count({ where: { id: { in: ids }, branchId: product.branchId, isActive: true, isTracked: true, deletedAt: null } })
-      if (active !== ids.length) throw new CatalogError('اختَر أصناف مخزون نشطة ومتابَعة في نفس الفرع.', 422)
-    }
+    const active = await tx.inventoryItem.findMany({ select: { id: true, unit: true }, where: { id: { in: ids }, branchId: product.branchId, isActive: true, isTracked: true, deletedAt: null } })
+    if (active.length !== ids.length) throw new CatalogError('اختَر أصناف مخزون نشطة ومتابَعة في نفس الفرع.', 422)
 
+    if ('ingredients' in data) {
+      for (const item of data.ingredients) {
+        if (!item.inputUnit) continue
+        const unit = active.find(row => String(row.id) === item.inventoryItemId)?.unit
+        const amount = unit && nativeQuantity(item.quantity, item.inputUnit, unit)
+        if (!amount || Number(amount) > 99999999.999) throw new CatalogError('راجع وحدة القياس ودقة الكمية. استخدم وحدة مخزون أصغر عند الحاجة.', 422)
+        item.quantity = amount
+        delete item.inputUnit
+      }
+    }
+    if (data.mode === 'recipe' && data.ingredients.some(item => Number(item.quantity) / Number(data.yieldQuantity) * (1 + Number(item.wastePercent) / 100) < 0.001)) {
+      throw new CatalogError('كمية أحد المكونات لكل وحدة أقل من 0.001. استخدم وحدة مخزون أصغر أو راجع عدد الوحدات.', 422)
+    }
     const previous = product.recipes[0]
     let oldValues: Prisma.InputJsonObject = {
       mode: previous?.isActive ? 'recipe' : product.inventoryItemId ? 'direct' : 'untracked',

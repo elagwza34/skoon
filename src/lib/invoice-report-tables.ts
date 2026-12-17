@@ -95,6 +95,8 @@ export const analysisHeaders = [
   'شامل الضريبة',
   'المرتجعات',
   'بعد الخصم',
+  'صافي التحصيل',
+  'تكلفة هالك الإلغاء',
 ]
 export function analysisRows(report: InvoiceReport) {
   return report.analysis.map((g) => [
@@ -109,7 +111,9 @@ export function analysisRows(report: InvoiceReport) {
       ? g.total
       : null,
     ['الدفع', 'التاريخ'].includes(g.group) ? g.refund : null,
-    g.group === 'التاريخ' ? g.net : null,
+    g.net,
+    g.collected,
+    g.waste,
   ])
 }
 export const explanation =

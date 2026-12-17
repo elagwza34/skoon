@@ -9,6 +9,7 @@ import {
   invoiceCells,
   invoiceTable,
   missing,
+  methods,
 } from './invoice-report-tables'
 
 const escape = (value: unknown) =>
@@ -33,12 +34,22 @@ function tables(r: InvoiceReport) {
         ['أنشأ التقرير', r.by],
         ['وقت الإنشاء', dateText(r.generated)],
         ...Object.entries(r.summary),
+        ...r.analysis.flatMap((g): Cell[][] => {
+          if (cancelled && g.group === 'التقدم') return [[g.group + ' · ' + g.key, g.count]]
+          if (g.group !== 'الدفع') return []
+          const method = methods[g.key] ?? g.key
+          return [
+            ['مدفوعات · ' + method, g.amount],
+            ['مرتجعات · ' + method, g.refund],
+            ['صافي التحصيل · ' + method, g.collected],
+          ]
+        }),
         ['الأساس', explanation],
       ],
     },
     { name: 'الفواتير', rows: [invoiceTable(cancelled), ...r.rows.map((row) => invoiceCells(row, cancelled))] },
     {
-      name: 'الأصناف',
+      name: 'تفاصيل المنتجات',
       rows: [
         ['الفاتورة', 'الصنف', 'المتغير', 'الكمية', 'سعر الوحدة', 'قبل الخصم', 'خصم الصنف', 'بعد خصم الصنف'],
         ...r.rows.flatMap((row) =>
@@ -62,6 +73,8 @@ function tables(r: InvoiceReport) {
           row.total,
           row.refund,
           row.net,
+          cancelled ? null : row.collected,
+          cancelled ? row.waste : null,
         ]),
       ],
     },
@@ -99,7 +112,7 @@ const col = (i: number) => String.fromCharCode(65 + i)
 function cell(sheet: number, row: number, index: number, value: Cell, label: Cell) {
   const ref = col(index) + (row + 1)
   const numeric =
-    [[], [7, 8, 9, 10, 14, 15], [4, 5, 6, 7], [3, 4, 5, 6, 7, 8, 9]][sheet].includes(index) ||
+    [[], [7, 8, 9, 10, 14, 15], [4, 5, 6, 7], [3, 4, 5, 6, 7, 8, 9, 10, 11]][sheet].includes(index) ||
     (sheet === 0 && index === 1 && row >= 7)
   const percent = (sheet === 3 && index === 6) || (sheet === 0 && String(label).endsWith('%'))
   if (row && value !== null) {

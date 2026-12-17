@@ -293,12 +293,16 @@ async function loadRows(tx: Prisma.TransactionClient, ids: bigint[], owner: bool
       served ||
       ['preparing', 'ready'].includes(stage) ||
       o.items.some((i) => i.preparationStartedAt || i.preparedQuantity)
-    const waste = o.items.flatMap((i) => i.wasteEvents)
+    // The same cause is used for earlier quantity reductions. Only count events
+    // explicitly linked to the final cancellation in its atomic audit record.
+    const linked = events.find((e) => e.action === 'order.cancel')?.data?.cancellationWasteIds
+    const idsAtCancellation = new Set(Array.isArray(linked) ? linked : [])
+    const waste = o.items.flatMap((i) => i.wasteEvents).filter((w) => idsAtCancellation.has(String(w.id)))
     const incomplete = o.items.some(
       (i) =>
         (i.preparationStartedAt || i.preparedQuantity) &&
         (i.preparedQuantity || i.quantity) > i.servedQuantity &&
-        !i.wasteEvents.length,
+        !i.wasteEvents.some((w) => idsAtCancellation.has(String(w.id))),
     )
     const at = cancelled ? o.cancelledAt?.toISOString() : payments[0]?.at
     return {
@@ -314,6 +318,8 @@ async function loadRows(tx: Prisma.TransactionClient, ids: bigint[], owner: bool
       cashier: (cancelled ? o.statusHistory[0]?.changedBy?.name : payments[0]?.cashier) ?? unknown,
       waiter: o.responsibleWaiter?.name ?? unknown,
       gross: money(o.itemsSubtotal),
+      itemDiscount: known ? money(o.itemDiscountAmount) : null,
+      invoiceDiscount: known ? money(o.discountAmount.minus(o.itemDiscountAmount)) : null,
       discount: known ? money(o.discountAmount) : null,
       net: known ? money(o.itemsSubtotal.minus(o.discountAmount)) : null,
       tax: money(o.taxAmount),
@@ -342,7 +348,7 @@ async function loadRows(tx: Prisma.TransactionClient, ids: bigint[], owner: bool
             ? 'غير مسجل'
             : 'قبل التحضير',
       waste:
-        incomplete || (!waste.length && (started || stage === unknown))
+        incomplete || waste.length !== idsAtCancellation.size || (!waste.length && (started || stage === unknown))
           ? null
           : money(sum(waste.map((w) => w.costTotal))),
       references: owner
@@ -429,6 +435,8 @@ export function aggregateInvoices(cancelled: boolean) {
       amount: Prisma.Decimal
       total: Prisma.Decimal
       refund: Prisma.Decimal
+      incomplete: boolean
+      waste: Prisma.Decimal | null
     }
   >()
   const highest: ReportRow[] = []
@@ -463,7 +471,11 @@ export function aggregateInvoices(cancelled: boolean) {
         amount: zero,
         total: zero,
         refund: zero,
+        incomplete: false,
+        waste: zero,
       }
+      if (label !== 'الدفع' && row.discount === null) g.incomplete = true
+      if (cancelled) g.waste = row.waste === null ? null : g.waste?.plus(row.waste) ?? null
       g.count++
       g.gross = g.gross.plus(row.gross)
       g.total = g.total.plus(row.total)
@@ -498,11 +510,13 @@ export function aggregateInvoices(cancelled: boolean) {
       key: g.key,
       count: g.count,
       gross: money(g.gross),
-      amount: money(g.amount),
+      amount: g.incomplete ? null : money(g.amount),
       total: money(g.total),
-      net: money(g.gross.minus(g.amount)),
-      average: average(g.amount, g.count),
-      percent: ratio(g.amount, g.gross),
+      net: g.incomplete || g.group !== 'التاريخ' ? null : money(g.gross.minus(g.amount)),
+      collected: g.group === 'الدفع' ? money(g.amount.minus(g.refund)) : null,
+      waste: cancelled && g.waste !== null ? money(g.waste) : null,
+      average: g.incomplete ? null : average(g.amount, g.count),
+      percent: g.incomplete ? null : ratio(g.amount, g.gross),
       refund: money(g.refund),
     }))
     const summary: Record<string, string | number | null> = cancelled
@@ -536,6 +550,14 @@ export function aggregateInvoices(cancelled: boolean) {
     if (!cancelled) {
       summary['خصومات الفواتير دون استرداد'] = money(retained)
       if (unallocated) summary['فواتير بخصم واسترداد جزئي دون توزيع موثوق'] = unallocated
+    }
+    if (missing) {
+      summary[cancelled ? 'الخصومات قبل الإلغاء' : 'إجمالي الخصومات المطبقة'] = null
+      summary['مجموع الخصومات الموثقة فقط'] = money(discount)
+      if (!cancelled) {
+        summary['أعلى خصم'] = null
+        summary['خصومات الفواتير دون استرداد'] = null
+      }
     }
     if (missing) summary['فواتير مستبعدة من حساب الخصم لعدم اكتمال البيانات'] = missing
     if (cancelled)
@@ -649,7 +671,7 @@ export async function invoiceReport(session: StaffSession, params: URLSearchPara
           count(*) FILTER (WHERE NOT reconciles) incomplete
         FROM (SELECT discount_amount,items_subtotal-discount_amount+tax_amount=total AND discount_amount>=item_discount_amount AS reconciles
           FROM orders WHERE status='cancelled' AND cancelled_at >= ${range.start} AND cancelled_at < ${range.end}) c`
-        result.summary['خصومات الملغى لكل الفترة خارج المبيعات'] = money(other.amount)
+        result.summary['خصومات الملغى لكل الفترة خارج المبيعات'] = other.incomplete ? null : money(other.amount)
         if (other.incomplete) result.summary['ملغاة بخصم غير متاح'] = Number(other.incomplete)
         const posted = await tx.refund.aggregate({
           where: { status: 'COMPLETED', executedAt: { gte: range.start, lt: range.end } },

@@ -21,6 +21,7 @@ export function buildPaymentRequestPayload(
 /** Explicit allowlist between HTTP JSON and the server-side payment writer. */
 export function paymentServiceInputFromRequest(body: Record<string, unknown>, idempotencyKey?: string | null) {
   return {
+    ...(body.servedVersion !== undefined && { servedVersion: body.servedVersion }),
     method: body.method,
     received: body.received,
     electronicPaymentConfirmed: body.electronicPaymentConfirmed,

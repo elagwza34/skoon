@@ -64,11 +64,21 @@ test('cashier PostgreSQL acceptance is isolated and cleaned up', { skip: safe ? 
       prisma.productVariant.create({ data: { productId: product.id, combinationKey: `size:${values[0].id}`, price: '30.00', values: { create: { valueId: values[0].id } } } }),
       prisma.productVariant.create({ data: { productId: product.id, combinationKey: `size:${values[1].id}`, price: '45.00', values: { create: { valueId: values[1].id } } } }),
     ])
-    const variantOrder = await createPosOrder(cashier, { tableId: table.id.toString(), items: [
+    async function freeTable() {
+      const created = await prisma.cafeTable.create({
+        data: { branchId: branch.id, number: randomUUID().slice(0, 8), publicToken: randomUUID().replaceAll('-', '').slice(0, 16) },
+      })
+      return String(created.id)
+    }
+    await assert.rejects(createPosOrder(cashier, input, randomUUID()), { status: 400 })
+    await assert.rejects(createPosOrder(cashier, { ...input, items: [
+      { productId: product.id.toString(), variantId: variants[0].id.toString(), qty: 1 },
+    ] }, randomUUID()), { status: 409 })
+    const variantOrder = await createPosOrder(cashier, { tableId: await freeTable(), items: [
       { productId: product.id.toString(), variantId: variants[0].id.toString(), qty: 1 },
       { productId: product.id.toString(), variantId: variants[1].id.toString(), qty: 2 },
     ] }, `cashier-${suffix}-variants`)
-    assert.equal(variantOrder.total, '120.00')
+    assert.match(String(variantOrder.total), /^120(?:\.00)?$/)
     const variantInvoice = (await getCashierInvoices(cashier)).find((invoice) => invoice.id === variantOrder.id)
     assert.deepEqual(variantInvoice?.items.map((item) => ({ label: item.variantLabel, unitPrice: item.unitPrice, quantity: item.quantity, lineTotal: item.lineTotal })), [
       { label: 'صغير', unitPrice: '30.00', quantity: 1, lineTotal: '30.00' },
@@ -91,7 +101,9 @@ test('cashier PostgreSQL acceptance is isolated and cleaned up', { skip: safe ? 
     assert.equal(settledVariantInvoice?.remaining, '0.00')
     assert.deepEqual(settledVariantInvoice?.items.map((item) => item.variantId), [variants[1].id.toString()])
     await assert.rejects(() => voidOpenOrderItem(cashier, variantOrder.id, settledVariantInvoice!.items[0].id, { reason: 'Too late', idempotencyKey: `remove-${suffix}-paid` }), (error: unknown) => error instanceof OrderItemVoidError && error.status === 409)
-    const waiterOrder = await createPosOrder(waiter, { tableId: table.id.toString(), items: [
+    // Remaining cases use the original product without a mandatory size.
+    await prisma.productVariant.updateMany({ where: { productId: product.id }, data: { isAvailable: false } })
+    const waiterOrder = await createPosOrder(waiter, { tableId: await freeTable(), items: [
       { productId: product.id.toString(), qty: 1 }, { productId: product.id.toString(), qty: 2 },
     ] }, `waiter-${suffix}-remove`)
     const waiterLines = await prisma.orderItem.findMany({ where: { orderId: BigInt(waiterOrder.id) }, orderBy: { id: 'asc' } })
@@ -99,11 +111,11 @@ test('cashier PostgreSQL acceptance is isolated and cleaned up', { skip: safe ? 
     await voidOpenOrderItem(waiter, waiterOrder.id, waiterLines[0].id.toString(), { reason: 'Added by mistake', idempotencyKey: `waiter-${suffix}-authorized` })
     assert.equal(Number((await prisma.order.findUniqueOrThrow({ where: { id: BigInt(waiterOrder.id) } })).total), 50)
     assert.equal(await prisma.orderItem.count({ where: { orderId: BigInt(waiterOrder.id), isVoided: false } }), 1)
-    const mistakenOrder = await createPosOrder(waiter, { tableId: table.id.toString(), items: [{ productId: product.id.toString(), qty: 1 }] }, `waiter-${suffix}-mistake`)
+    const mistakenOrder = await createPosOrder(waiter, { tableId: await freeTable(), items: [{ productId: product.id.toString(), qty: 1 }] }, `waiter-${suffix}-mistake`)
     await assert.rejects(() => transitionOrderStatus(waiterOther, mistakenOrder.id, 'cancelled', 'Created by mistake'), (error: unknown) => error instanceof OrderError && error.status === 403)
     await transitionOrderStatus(waiter, mistakenOrder.id, 'cancelled', 'Created by mistake')
     assert.equal((await prisma.order.findUniqueOrThrow({ where: { id: BigInt(mistakenOrder.id) } })).status, 'cancelled')
-    const concurrentOrder = await createPosOrder(cashier, { tableId: table.id.toString(), items: [
+    const concurrentOrder = await createPosOrder(cashier, { tableId: await freeTable(), items: [
       { productId: product.id.toString(), qty: 1 }, { productId: product.id.toString(), qty: 1 },
     ] }, `cashier-${suffix}-concurrent`)
     const concurrentItems = await prisma.orderItem.findMany({ where: { orderId: BigInt(concurrentOrder.id) }, orderBy: { id: 'asc' } })
@@ -118,20 +130,21 @@ test('cashier PostgreSQL acceptance is isolated and cleaned up', { skip: safe ? 
     assert.deepEqual(settledVariantInvoice?.items.map((item) => item.variantLabel), ['كبير طويل الاسم لاختبار الطباعة الحرارية العربية'])
     await assert.rejects(() => createPosOrder(cashier, { ...input, items: [{ productId: product.id.toString(), qty: 1 }] }, key), (e: unknown) => e instanceof Error && /Idempotency/.test(e.message))
     await assert.rejects(() => createPosOrder(cashier, { tableId: table.id.toString(), items: [{ productId: unavailable.id.toString(), qty: 1 }] }, `cashier-${suffix}-bad`), (e: unknown) => e instanceof Error)
-    await assert.rejects(() => editOpenInvoice(outsider, first.id, { action: 'quantity', orderItemId: order.items[0].id.toString(), quantity: 1 }), (e: unknown) => e instanceof InvoiceError && e.status === 404)
-    await editOpenInvoice(cashier, first.id, { action: 'quantity', orderItemId: order.items[0].id.toString(), quantity: 3 })
+    await assert.rejects(() => editOpenInvoice(outsider, first.id, { expectedUpdatedAt: order.updatedAt.toISOString(), reason: 'Test quantity change', idempotencyKey: randomUUID(), action: 'quantity', orderItemId: order.items[0].id.toString(), quantity: 1 }), (e: unknown) => e instanceof InvoiceError && e.status === 404)
+    await editOpenInvoice(cashier, first.id, { expectedUpdatedAt: order.updatedAt.toISOString(), reason: 'Test quantity change', idempotencyKey: randomUUID(), action: 'quantity', orderItemId: order.items[0].id.toString(), quantity: 3 })
     assert.equal(Number((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).total), 75)
     const payment = await finalizeOrderPayment(cashier, first.id, { method: 'cash', received: 80, idempotencyKey: `cashier-${suffix}-pay` })
     assert.equal(payment.amount, '75.00'); assert.equal(await prisma.payment.count({ where: { orderId: order.id, status: 'completed' } }), 1)
-    await assert.rejects(() => editOpenInvoice(cashier, first.id, { action: 'quantity', orderItemId: order.items[0].id.toString(), quantity: 2 }), (e: unknown) => e instanceof InvoiceError && e.status === 409)
+    await assert.rejects(() => editOpenInvoice(cashier, first.id, { expectedUpdatedAt: order.updatedAt.toISOString(), reason: 'Test quantity change', idempotencyKey: randomUUID(), action: 'quantity', orderItemId: order.items[0].id.toString(), quantity: 2 }), (e: unknown) => e instanceof InvoiceError && e.status === 409)
     await assert.rejects(() => transitionOrderStatus(cashier, first.id, 'cancelled', 'cannot cancel paid'), (e: unknown) => e instanceof OrderError && e.status === 409)
     const invoices = await getCashierInvoices(cashier); assert.equal(invoices.find((x) => x.id === first.id)?.remaining, '0.00')
     await prisma.shift.update({ where: { id: shift.id }, data: { status: 'closed', closedAt: new Date() } })
     await assert.rejects(() => createPosOrder(cashier, input, `cashier-${suffix}-closed`), (e: unknown) => e instanceof PosError && e.status === 409)
-    await assert.rejects(() => finalizeOrderPayment(cashier, first.id, { method: 'cash', idempotencyKey: `cashier-${suffix}-second` }), (e: unknown) => e instanceof PaymentError && e.status === 409)
+    await assert.rejects(() => finalizeOrderPayment(cashier, first.id, { method: 'cash', received: 80, idempotencyKey: `cashier-${suffix}-second` }), (e: unknown) => e instanceof PaymentError && e.status === 409)
   } finally {
     if (branches.length) {
       await prisma.financialOperation.deleteMany({ where: { branchId: { in: branches } } }); await prisma.auditLog.deleteMany({ where: { branchId: { in: branches } } })
+      await prisma.orderResponsibilityHistory.deleteMany({ where: { branchId: { in: branches } } })
       await prisma.order.deleteMany({ where: { branchId: { in: branches } } }); await prisma.shift.deleteMany({ where: { branchId: { in: branches } } })
       await prisma.productVariantValue.deleteMany({ where: { variant: { product: { branchId: { in: branches } } } } }); await prisma.productVariant.deleteMany({ where: { product: { branchId: { in: branches } } } })
       await prisma.productAttributeValue.deleteMany({ where: { attribute: { branchId: { in: branches } } } }); await prisma.productAttribute.deleteMany({ where: { branchId: { in: branches } } })

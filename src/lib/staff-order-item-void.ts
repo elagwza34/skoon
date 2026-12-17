@@ -85,12 +85,12 @@ export async function voidOpenOrderItem(session: StaffSession, orderIdRaw: strin
     if (blocker === 'last_item') throw new OrderItemVoidError('هذا آخر صنف؛ استخدم إلغاء الطلب بالكامل مع تسجيل السبب', 409)
 
     try {
-      if (item.preparedQuantity > 0) {
-        await consumeOrderReservations(tx, orderId, session.id, 'waste', parsed.data.reason, [{ orderItemId, quantity: item.preparedQuantity }])
+      const prepared = item.preparedQuantity || (item.preparationStartedAt ? item.quantity : 0)
+      if (prepared > 0) {
+        await consumeOrderReservations(tx, orderId, session.id, 'waste', parsed.data.reason, [{ orderItemId, quantity: prepared }])
       }
-      if (parsed.data.releaseStock !== false) {
-        await releaseOrderItemReservations(tx, orderId, orderItemId)
-      }
+      // A voided line cannot be served later. Only unused holds are released.
+      await releaseOrderItemReservations(tx, orderId, orderItemId)
     } catch (error) {
       if (error instanceof StockError) throw new OrderItemVoidError(error.message, error.status)
       throw error

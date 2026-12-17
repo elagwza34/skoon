@@ -1,6 +1,6 @@
 'use client'
 
-import { useMemo, useState, useTransition } from 'react'
+import { useEffect, useMemo, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -37,7 +37,7 @@ export function InventoryBoard({
   createBranches?: { id: string; name: string }[]
 }) {
   const router = useRouter()
-  const [, startTransition] = useTransition()
+  const [refreshing, startTransition] = useTransition()
   const [query, setQuery] = useState('')
   const [lowOnly, setLowOnly] = useState(false)
   const [branchFilter, setBranchFilter] = useState('')
@@ -53,6 +53,22 @@ export function InventoryBoard({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
+
+  useEffect(() => {
+    const refresh = () => {
+      if (!saving && !refreshing && navigator.onLine && document.visibilityState === 'visible') {
+        startTransition(() => router.refresh())
+      }
+    }
+    const timer = window.setInterval(refresh, 5000)
+    document.addEventListener('visibilitychange', refresh)
+    window.addEventListener('focus', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+      window.removeEventListener('focus', refresh)
+    }
+  }, [router, refreshing, saving])
 
   const rows = useMemo(() => {
     const q = query.trim()

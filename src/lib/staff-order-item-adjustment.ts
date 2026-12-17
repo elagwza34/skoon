@@ -8,7 +8,7 @@ import { createOrderItemVariantSnapshot } from '@/lib/order-item-variant'
 import { prisma } from '@/lib/prisma'
 import type { StaffSession } from '@/lib/session'
 import { staffCanAccessBranch } from '@/lib/session'
-import { consumeOrderReservations, releaseOrderItemReservationUnits, releaseOrderItemReservations, reserveOrderItemInventory, StockError } from '@/lib/staff-inventory-engine'
+import { consumeOrderReservations, releaseOrderItemReservationUnits, reserveOrderItemInventory, StockError } from '@/lib/staff-inventory-engine'
 import { getOpenShift } from '@/lib/staff-shifts'
 import { lockAndReadShift } from '@/lib/financial-shift-lock'
 
@@ -125,14 +125,26 @@ export async function adjustOrderItem(session: StaffSession, orderIdRaw: string,
     await tx.$queryRaw`SELECT id FROM order_items WHERE id = ${itemId} AND order_id = ${orderId} FOR UPDATE`
     const item = await loadItem(tx, orderId, itemId)
     if (item.updatedAt.toISOString() !== parsed.data.expectedUpdatedAt) throw new OrderItemAdjustmentError('تغيّر الصنف في المطبخ؛ حدّث الصفحة وراجع الكميات', 409)
+    const started = item.preparedQuantity || (item.preparationStartedAt ? item.quantity : 0)
     const plan = planOrderItemAdjustment(parsed.data.action === 'quantity'
-      ? { action: 'quantity', currentQuantity: item.quantity, preparedQuantity: item.preparedQuantity, servedQuantity: item.servedQuantity, targetQuantity: parsed.data.targetQuantity }
-      : { action: 'variant', currentQuantity: item.quantity, preparedQuantity: item.preparedQuantity, servedQuantity: item.servedQuantity, replaceQuantity: parsed.data.replaceQuantity })
+      ? { action: 'quantity', currentQuantity: item.quantity, preparedQuantity: started, servedQuantity: item.servedQuantity, targetQuantity: parsed.data.targetQuantity }
+      : { action: 'variant', currentQuantity: item.quantity, preparedQuantity: started, servedQuantity: item.servedQuantity, replaceQuantity: parsed.data.replaceQuantity })
     if (plan.blocked === 'served') throw new OrderItemAdjustmentError('لا يمكن تعديل صنف تم تقديم جزء منه عبر مسار النادل', 409)
     if (plan.blocked === 'quantity') throw new OrderItemAdjustmentError('كمية الاستبدال أكبر من كمية الصنف')
 
     const createdIds: string[] = []
-    let wasteQuantity = 0
+    const wasteQuantity = plan.wasteQuantity
+    // Keep the original reservation and recipe snapshot for retained units.
+    async function removeUnits(remaining: number) {
+      if (wasteQuantity) await consumeOrderReservations(tx, orderId, session.id, 'waste', reason,
+        [{ orderItemId: item.id, quantity: wasteQuantity }])
+      if (plan.releasedUnits) await releaseOrderItemReservationUnits(tx, orderId, item.id, plan.releasedUnits, item.quantity - wasteQuantity)
+      await tx.orderItem.update({ where: { id: item.id }, data: remaining ? {
+        quantity: remaining, preparedQuantity: Math.min(remaining, item.preparedQuantity),
+        lineTotal: (Number(item.unitPrice) * remaining).toFixed(2), discountValue: adjustedDiscountValue(item, remaining),
+      } : { isVoided: true, voidReason: reason } })
+    }
+    const reason = parsed.data.reason
     try {
       if (parsed.data.action === 'quantity') {
         const target = parsed.data.targetQuantity
@@ -141,42 +153,14 @@ export async function adjustOrderItem(session: StaffSession, orderIdRaw: string,
           const extra = await cloneLine(tx, item, { quantity: target - item.quantity })
           if (lockedOrder.sent_to_kitchen_at) await reserveOrderItemInventory(tx, orderId, extra.id)
           createdIds.push(extra.id.toString())
-        } else if (target >= item.preparedQuantity) {
-          await releaseOrderItemReservationUnits(tx, orderId, item.id, item.quantity - target, item.quantity)
-          await tx.orderItem.update({ where: { id: item.id }, data: { quantity: target, lineTotal: (Number(item.unitPrice) * target).toFixed(2), discountValue: adjustedDiscountValue(item, target) } })
-        } else {
-          wasteQuantity = item.preparedQuantity - target
-          if (wasteQuantity) await consumeOrderReservations(tx, orderId, session.id, 'waste', parsed.data.reason, [{ orderItemId: item.id, quantity: wasteQuantity }])
-          await releaseOrderItemReservations(tx, orderId, item.id)
-          await tx.orderItem.update({ where: { id: item.id }, data: { isVoided: true, voidReason: parsed.data.reason } })
-          const retained = await cloneLine(tx, item, { quantity: target, preparedQuantity: target })
-          if (lockedOrder.sent_to_kitchen_at) await reserveOrderItemInventory(tx, orderId, retained.id)
-          createdIds.push(retained.id.toString())
-        }
+        } else await removeUnits(target)
       } else {
         if (parsed.data.replaceQuantity > item.quantity) throw new OrderItemAdjustmentError('كمية الاستبدال أكبر من كمية الصنف')
         const variant = await tx.productVariant.findFirst({ where: { id: BigInt(parsed.data.variantId), productId: item.productId, isActive: true, isAvailable: true, archivedAt: null }, include: { values: { include: { value: { include: { attribute: true } } } } } })
         if (!variant) throw new OrderItemAdjustmentError('المتغير البديل غير متاح', 422)
         if (item.productVariantId === variant.id) throw new OrderItemAdjustmentError('اختر متغيرًا مختلفًا')
         const replacing = parsed.data.replaceQuantity
-        const unprepared = item.quantity - item.preparedQuantity
-        if (replacing <= unprepared) {
-          const remaining = item.quantity - replacing
-          await releaseOrderItemReservationUnits(tx, orderId, item.id, replacing, item.quantity)
-          if (remaining === 0) await tx.orderItem.update({ where: { id: item.id }, data: { isVoided: true, voidReason: parsed.data.reason } })
-          else await tx.orderItem.update({ where: { id: item.id }, data: { quantity: remaining, lineTotal: (Number(item.unitPrice) * remaining).toFixed(2), discountValue: adjustedDiscountValue(item, remaining) } })
-        } else {
-          wasteQuantity = replacing - unprepared
-          if (wasteQuantity) await consumeOrderReservations(tx, orderId, session.id, 'waste', parsed.data.reason, [{ orderItemId: item.id, quantity: wasteQuantity }])
-          await releaseOrderItemReservations(tx, orderId, item.id)
-          await tx.orderItem.update({ where: { id: item.id }, data: { isVoided: true, voidReason: parsed.data.reason } })
-          const remaining = item.quantity - replacing
-          const retainedPrepared = item.preparedQuantity - wasteQuantity
-          if (remaining) {
-            const retained = await cloneLine(tx, item, { quantity: remaining, preparedQuantity: retainedPrepared })
-            if (lockedOrder.sent_to_kitchen_at) await reserveOrderItemInventory(tx, orderId, retained.id); createdIds.push(retained.id.toString())
-          }
-        }
+        await removeUnits(item.quantity - replacing)
         const replacement = await cloneLine(tx, item, { quantity: replacing, variant })
         if (lockedOrder.sent_to_kitchen_at) await reserveOrderItemInventory(tx, orderId, replacement.id); createdIds.push(replacement.id.toString())
       }

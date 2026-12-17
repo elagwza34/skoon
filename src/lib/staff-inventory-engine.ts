@@ -26,12 +26,20 @@ export function proportionalReservationConsumption(remainingReservation: number,
   return round3(remainingReservation * requestedUnits / remainingMenuUnits)
 }
 
-async function lockItem(tx: Tx, id: bigint) {
+async function lockItem(tx: Tx, id: bigint, branchId: bigint, reserving = false) {
   const rows = await tx.$queryRaw<{ id: bigint; current_stock: unknown }[]>`
-    SELECT id, current_stock FROM inventory_items WHERE id = ${id} FOR UPDATE
+    SELECT id, current_stock FROM inventory_items WHERE id = ${id} AND branch_id = ${branchId}
+      AND (NOT ${reserving} OR (is_tracked AND is_active AND deleted_at IS NULL)) FOR UPDATE
   `
   if (!rows[0]) throw new StockError('صنف المخزون غير موجود', 404)
   return Number(rows[0].current_stock)
+}
+
+// FEFO can empty a different physical batch than the FIFO cost layer.
+async function costBalance(tx: Tx, inventoryItemId: bigint) {
+  const result = await tx.inventoryBatch.aggregate({ where: { inventoryItemId, remainingCostQuantity: { gt: 0 } },
+    _sum: { remainingCostQuantity: true } })
+  return Number(result._sum.remainingCostQuantity ?? 0)
 }
 
 async function lockBatch(tx: Tx, id: bigint) {
@@ -89,6 +97,7 @@ async function orderDemand(tx: Tx, orderId: bigint, onlyItemId?: bigint): Promis
     } else if (recipe) {
       if (line.product.inventoryItemId) throw new StockError('المنتج لا يمكن أن يملك وصفة ومخزونًا مباشرًا معًا', 422)
       const yieldQuantity = Number(recipe.yieldQuantity)
+      if (!recipe.items.length) throw new StockError('الوصفة النشطة لا تحتوي على مكونات', 422)
       if (yieldQuantity <= 0) throw new StockError('كمية إنتاج الوصفة غير صالحة', 422)
       for (const ingredient of recipe.items) {
         add(ingredient.inventoryItemId, Number(ingredient.quantity) / yieldQuantity * (1 + Number(ingredient.wastePercent) / 100))
@@ -116,16 +125,28 @@ async function orderDemand(tx: Tx, orderId: bigint, onlyItemId?: bigint): Promis
  * stock without an opening/receipt layer intentionally fails closed: historical
  * cost must be reconciled explicitly, never guessed.
  */
-export async function reserveOrderInventory(tx: Tx, orderId: bigint): Promise<void> {
+export async function reserveOrderInventory(tx: Tx, orderId: bigint, trackedOnly = false): Promise<boolean> {
   const demand = await orderDemand(tx, orderId)
+  if (trackedOnly && !demand.length) return false
   await setDispatchInventorySnapshot(tx, orderId, demand)
-  if (!demand.length) return
+  if (!demand.length) return false
   const order = await tx.order.findUnique({ where: { id: orderId }, select: { branchId: true } })
   if (!order) throw new StockError('الطلب غير موجود', 404)
 
   const existing = await tx.inventoryReservation.count({ where: { orderItem: { orderId }, status: 'active' } })
   if (existing) throw new StockError('للطلب حجز مخزون قائم بالفعل')
 
+  await checkDemand(tx, order.branchId, demand)
+  await tx.inventoryReservation.createMany({ data: demand.map((d) => ({ orderItemId: d.orderItemId, inventoryItemId: d.inventoryItemId, branchId: order.branchId, quantity: d.quantity.toFixed(3) })) })
+  return true
+}
+
+/** Draft orders check stock but only approval or dispatch acquires a hold. */
+export async function checkOrderInventory(tx: Tx, orderId: bigint, branchId: bigint) {
+  await checkDemand(tx, branchId, await orderDemand(tx, orderId))
+}
+
+async function checkDemand(tx: Tx, branchId: bigint, demand: Demand[]) {
   const totals = new Map<string, { id: bigint; quantity: number }>()
   for (const d of demand) {
     const old = totals.get(d.inventoryItemId.toString())
@@ -133,20 +154,19 @@ export async function reserveOrderInventory(tx: Tx, orderId: bigint): Promise<vo
   }
 
   for (const total of [...totals.values()].sort((a, b) => Number(a.id - b.id))) {
-    const onHand = await lockItem(tx, total.id)
+    const onHand = await lockItem(tx, total.id, branchId, true)
     const reserved = await activeReservedQuantity(tx, total.id)
     const batches = await tx.inventoryBatch.findMany({
       where: { inventoryItemId: total.id, remainingQuantity: { gt: 0 }, OR: [{ expiresAt: null }, { expiresAt: { gte: new Date() } }] },
-      select: { remainingQuantity: true, remainingCostQuantity: true },
+      select: { remainingQuantity: true },
     })
     const usablePhysical = batches.reduce((sum, b) => sum + Number(b.remainingQuantity), 0)
-    const usableCost = batches.reduce((sum, b) => sum + Number(b.remainingCostQuantity), 0)
+    const usableCost = await costBalance(tx, total.id)
     const available = onHand - reserved
     if (total.quantity > available + 1e-9 || total.quantity > usablePhysical - reserved + 1e-9 || total.quantity > usableCost - reserved + 1e-9) {
       throw new StockError('المخزون المتاح غير كافٍ أو يحتاج إلى طبقة رصيد افتتاحي موثقة', 422)
     }
   }
-  await tx.inventoryReservation.createMany({ data: demand.map((d) => ({ orderItemId: d.orderItemId, inventoryItemId: d.inventoryItemId, branchId: order.branchId, quantity: d.quantity.toFixed(3) })) })
 }
 
 /** Reserve one newly-created preparation line without disturbing reservations
@@ -159,23 +179,7 @@ export async function reserveOrderItemInventory(tx: Tx, orderId: bigint, orderIt
   const order = await tx.order.findUnique({ where: { id: orderId }, select: { branchId: true } })
   if (!order) throw new StockError('الطلب غير موجود', 404)
   if (await tx.inventoryReservation.count({ where: { orderItemId } })) throw new StockError('للصنف حجز مخزون قائم بالفعل')
-  const totals = new Map<string, { id: bigint; quantity: number }>()
-  for (const entry of demand) {
-    const previous = totals.get(entry.inventoryItemId.toString())
-    totals.set(entry.inventoryItemId.toString(), { id: entry.inventoryItemId, quantity: round3((previous?.quantity ?? 0) + entry.quantity) })
-  }
-  for (const total of [...totals.values()].sort((a, b) => Number(a.id - b.id))) {
-    const onHand = await lockItem(tx, total.id)
-    const [reserved, batches] = await Promise.all([
-      activeReservedQuantity(tx, total.id),
-      tx.inventoryBatch.findMany({ where: { inventoryItemId: total.id, remainingQuantity: { gt: 0 }, OR: [{ expiresAt: null }, { expiresAt: { gte: new Date() } }] }, select: { remainingQuantity: true, remainingCostQuantity: true } }),
-    ])
-    const usablePhysical = batches.reduce((sum, batch) => sum + Number(batch.remainingQuantity), 0)
-    const usableCost = batches.reduce((sum, batch) => sum + Number(batch.remainingCostQuantity), 0)
-    if (total.quantity > onHand - reserved + 1e-9 || total.quantity > usablePhysical - reserved + 1e-9 || total.quantity > usableCost - reserved + 1e-9) {
-      throw new StockError('المخزون المتاح غير كافٍ للعمل الإضافي', 422)
-    }
-  }
+  await checkDemand(tx, order.branchId, demand)
   await tx.inventoryReservation.createMany({ data: demand.map((entry) => ({ orderItemId: entry.orderItemId, inventoryItemId: entry.inventoryItemId, branchId: order.branchId, quantity: entry.quantity.toFixed(3) })) })
 }
 
@@ -196,9 +200,8 @@ export async function releaseOrderItemReservationUnits(tx: Tx, orderId: bigint, 
   if (!Number.isInteger(removedUnits) || removedUnits <= 0 || removedUnits > originalUnits) throw new StockError('كمية تحرير الحجز غير صالحة')
   const reservations = await tx.inventoryReservation.findMany({ where: { orderItemId, orderItem: { orderId }, status: 'active' }, orderBy: { id: 'asc' } })
   for (const reservation of reservations) {
-    const proportional = round3(Number(reservation.quantity) * removedUnits / originalUnits)
     const remaining = round3(Number(reservation.quantity) - Number(reservation.consumedQuantity) - Number(reservation.releasedQuantity))
-    const release = Math.min(proportional, remaining)
+    const release = proportionalReservationConsumption(remaining, removedUnits, originalUnits)
     if (release <= 0) continue
     const releasedAfter = round3(Number(reservation.releasedQuantity) + release)
     const exhausted = releasedAfter + Number(reservation.consumedQuantity) >= Number(reservation.quantity) - 1e-9
@@ -246,12 +249,13 @@ export async function consumeOrderReservations(
   mode: ConsumeMode,
   reason?: string,
   requestedItems?: readonly { orderItemId: bigint; quantity: number }[],
-): Promise<void> {
+): Promise<string[]> {
+  const wasteIds: string[] = []
   const requestedByItem = new Map((requestedItems ?? []).map((item) => [item.orderItemId.toString(), item.quantity]))
   if (requestedItems && requestedByItem.size !== requestedItems.length) throw new StockError('الصنف مكرر في طلب التقديم', 400)
   const reservations = await tx.inventoryReservation.findMany({
     where: { orderItem: { orderId }, status: 'active' },
-    orderBy: { id: 'asc' },
+    orderBy: [{ inventoryItemId: 'asc' }, { id: 'asc' }],
     include: { orderItem: { select: { id: true, quantity: true, servedQuantity: true, preparationStartedById: true } }, inventoryItem: { select: { id: true, branchId: true } } },
   })
   const servedDeltas = new Map<string, number>()
@@ -295,7 +299,7 @@ export async function consumeOrderReservations(
     const remainingReservation = Number(reservation.quantity) - Number(reservation.consumedQuantity) - Number(reservation.releasedQuantity)
     const quantity = proportionalReservationConsumption(remainingReservation, requested, remainingMenuUnits)
     if (quantity <= 0 || quantity > remainingReservation + 1e-9) throw new StockError('حجز المخزون لا يغطي كمية التقديم', 409)
-    const onHand = await lockItem(tx, reservation.inventoryItemId)
+    const onHand = await lockItem(tx, reservation.inventoryItemId, reservation.branchId)
     if (onHand + 1e-9 < quantity) throw new StockError('المخزون الفعلي غير كافٍ للاستهلاك', 409)
     const batches = await tx.inventoryBatch.findMany({
       where: { inventoryItemId: reservation.inventoryItemId, remainingQuantity: { gt: 0 }, OR: [{ expiresAt: null }, { expiresAt: { gte: new Date() } }] },
@@ -353,6 +357,7 @@ export async function consumeOrderReservations(
     } })
     if (mode === 'waste') {
       const waste = await tx.wasteEvent.create({ data: { branchId: reservation.inventoryItem.branchId, orderItemId: reservation.orderItemId, responsibleId: reservation.orderItem.preparationStartedById, recordedById: actorId, quantity: quantity.toFixed(3), cause: 'prepared_cancellation', reason: reason ?? 'إلغاء بعد بدء التحضير', costTotal: costTotal.toFixed(2) } })
+      wasteIds.push(String(waste.id))
       if (reservation.orderItem.preparationStartedById) {
         await tx.employeeAccountability.create({ data: { branchId: reservation.inventoryItem.branchId, employeeId: reservation.orderItem.preparationStartedById, wasteEventId: waste.id, amount: costTotal.toFixed(2) } })
       }
@@ -363,6 +368,7 @@ export async function consumeOrderReservations(
       await tx.orderItem.update({ where: { id: BigInt(orderItemId) }, data: { servedQuantity: { increment: delta } } })
     }
   }
+  return wasteIds
 }
 
 /** Item-level serving entry point. Only the selected line's proportional input

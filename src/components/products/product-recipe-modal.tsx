@@ -1,13 +1,14 @@
 'use client'
 
 import { useEffect, useState, type FormEvent } from 'react'
+import { alternativeUnit } from '@/lib/recipe-units'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Modal } from '@/components/ui/modal'
 import type { getProductRecipe } from '@/lib/staff-product-recipes'
 
 type Workspace = Awaited<ReturnType<typeof getProductRecipe>>
-type Ingredient = Workspace['base']['ingredients'][number]
+type Ingredient = Workspace['base']['ingredients'][number] & { inputUnit?: string }
 const selectStyle = 'min-h-11 w-full min-w-0 rounded-md border border-border bg-background px-3 text-sm'
 const blankIngredient: Ingredient = { inventoryItemId: '', quantity: '', wastePercent: '0' }
 const decimalInput = (value: string) => value
@@ -43,7 +44,7 @@ export function ProductRecipeModal({ product, onClose, onSaved }: {
   const modifier = workspace?.modifiers.find(item => `modifier:${item.id}` === target)
   const option = variant ?? modifier
   const base = workspace?.base
-  const ingredients = option?.ingredients ?? base?.ingredients ?? []
+  const ingredients: Ingredient[] = option?.ingredients ?? base?.ingredients ?? []
   const showIngredients = option || base?.mode === 'recipe'
 
   function updateBase(changes: Partial<Workspace['base']>) {
@@ -66,7 +67,7 @@ export function ProductRecipeModal({ product, onClose, onSaved }: {
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!base || busy) return
-    const amounts = ingredients.map(({ inventoryItemId, quantity }) => ({ inventoryItemId, quantity }))
+    const amounts = ingredients.map(({ inventoryItemId, quantity, inputUnit }) => ({ inventoryItemId, quantity, inputUnit }))
     const payload = variant ? { mode: 'variant', variantId: variant.id, ingredients: amounts }
       : modifier ? { mode: 'modifier', optionId: modifier.id, ingredients: amounts }
       : base.mode === 'recipe' ? { mode: 'recipe', yieldQuantity: base.yieldQuantity, ingredients: base.ingredients }
@@ -144,7 +145,7 @@ export function ProductRecipeModal({ product, onClose, onSaved }: {
             )}
             {modifier && <p className="text-sm text-muted-foreground">المقادير دي بتتزود على الريسبي عند اختيار الإضافة. لو الإضافة مشتركة، التعديل يطبق على كل المنتجات المرتبطة بها في الفرع.</p>}
             {!option && base.mode === 'recipe' && (
-              <label className="grid gap-1 text-sm">عدد الوحدات اللي بتطلع من المقادير
+              <label className="grid gap-1 text-sm">عدد الحصص الناتجة من كل المقادير (اكتب 1 لو المقادير لكوب واحد)
                 <Input required inputMode="decimal" dir="ltr" value={base.yieldQuantity} disabled={busy} onChange={event => updateBase({ yieldQuantity: decimalInput(event.target.value) })} />
               </label>
             )}
@@ -157,15 +158,22 @@ export function ProductRecipeModal({ product, onClose, onSaved }: {
                   return (
                     <div key={index} className="grid gap-2 rounded-lg border border-border p-2 sm:grid-cols-2">
                       <label className="grid gap-1 text-sm">المكوّن {index + 1}
-                        <select required className={selectStyle} value={item.inventoryItemId} onChange={event => updateIngredient(index, { inventoryItemId: event.target.value })}>
+                        <select required className={selectStyle} value={item.inventoryItemId} onChange={event => updateIngredient(index, { inventoryItemId: event.target.value, inputUnit: undefined })}>
                           <option value="">اختر المكوّن</option>
                           {inactiveItemOption(item.inventoryItemId)}
                           {inventoryOptions}
                         </select>
                       </label>
-                      <label className="grid gap-1 text-sm">الكمية{unit ? ` (${unit})` : ''}
+                      <label className="grid gap-1 text-sm">الكمية{unit ? ` (${item.inputUnit ?? unit})` : ''}
                         <Input required inputMode="decimal" dir="ltr" value={item.quantity} onChange={event => updateIngredient(index, { quantity: decimalInput(event.target.value) })} />
                       </label>
+                      {unit && alternativeUnit(unit) && <label className="grid gap-1 text-sm">وحدة إدخال الكمية
+                        <select className={selectStyle} value={item.inputUnit ?? unit}
+                          onChange={event => updateIngredient(index, { inputUnit: event.target.value })}>
+                          <option value={unit}>{unit} (وحدة المخزون)</option>
+                          <option value={alternativeUnit(unit)}>{alternativeUnit(unit)}</option>
+                        </select>
+                      </label>}
                       {!option && <label className="grid gap-1 text-sm">هدر التحضير القياسي (%)
                         <Input required inputMode="decimal" dir="ltr" value={item.wastePercent} onChange={event => updateIngredient(index, { wastePercent: decimalInput(event.target.value) })} />
                       </label>}

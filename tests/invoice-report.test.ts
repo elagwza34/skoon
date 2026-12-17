@@ -102,10 +102,30 @@ test('print escapes input, XLSX uses numeric money and inert strings on four RTL
   assert.match(html, /700.00/)
   assert.doesNotMatch(html, /<script>alert|<nav/)
   const files = unzipSync(workbook(report))
+  assert.match(strFromU8(files['xl/workbook.xml']), /تفاصيل المنتجات/)
+  for (const sheet of [1, 4]) {
+    const xml = strFromU8(files['xl/worksheets/sheet' + sheet + '.xml'])
+    assert.match(xml, /صافي التحصيل/)
+    assert.match(xml, /<v>500.00<\/v>/)
+  }
   const xml = strFromU8(files['xl/worksheets/sheet2.xml'])
   assert.match(xml, /قيمة الخصم/)
   assert.match(xml, /<v>100.00<\/v>/)
   assert.match(xml, /=1\+1/)
   assert.doesNotMatch(xml, /<f[ >]/)
   for (let i = 1; i <= 4; i++) assert.match(strFromU8(files['xl/worksheets/sheet' + i + '.xml']), /rightToLeft="1"/)
+})
+
+test('unknown discounts cannot appear as zero in the summary or daily chart', () => {
+  const report = aggregateInvoices(false)
+  report.add(row)
+  report.add({ ...row, discount: null, discounts: [] })
+  const { summary, analysis } = report.finish()
+  assert.equal(summary['إجمالي الخصومات المطبقة'], null)
+  assert.equal(summary['مجموع الخصومات الموثقة فقط'], '100.00')
+  const daily = analysis.find(g => g.group === 'التاريخ')!
+  assert.equal(daily.net, null)
+  assert.equal(daily.percent, null)
+  assert.equal(daily.amount, null)
+  assert.equal(analysis.find(g => g.key === 'instapay')?.collected, '1000.00')
 })

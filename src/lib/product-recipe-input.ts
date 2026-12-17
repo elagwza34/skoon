@@ -11,7 +11,7 @@ export const recipeEntityId = z.string().refine(value =>
 const measure = z.string().regex(/^\d{1,8}(?:\.\d{1,3})?$/).refine(value => Number(value) > 0)
 const yieldQuantity = z.string().regex(/^\d{1,8}(?:\.\d{1,2})?$/).refine(value => Number(value) > 0)
 const waste = z.string().regex(/^\d{1,3}(?:\.\d{1,2})?$/).refine(value => Number(value) <= 100)
-const ingredient = z.object({ inventoryItemId: recipeEntityId, quantity: measure }).strict()
+const ingredient = z.object({ inventoryItemId: recipeEntityId, quantity: measure, inputUnit: z.string().max(20).optional() }).strict()
 const ingredientWithWaste = ingredient.extend({ wastePercent: waste })
 const unique = (items: { inventoryItemId: string }[]) => new Set(items.map(item => item.inventoryItemId)).size === items.length
 
