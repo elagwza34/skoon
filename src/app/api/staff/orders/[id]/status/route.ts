@@ -23,7 +23,7 @@ export async function POST(req: Request, { params }: Params) {
 
   const { id } = await params
 
-  let body: { action?: string; to?: unknown; reason?: unknown; items?: unknown; mode?: unknown; itemIds?: unknown; idempotencyKey?: unknown; interventionReason?: unknown }
+  let body: { action?: string; to?: unknown; reason?: unknown; expectedUpdatedAt?: unknown; items?: unknown; mode?: unknown; itemIds?: unknown; idempotencyKey?: unknown; interventionReason?: unknown }
   try {
     body = await req.json()
   } catch {
@@ -64,7 +64,7 @@ export async function POST(req: Request, { params }: Params) {
   }
 
   try {
-    const result = await transitionOrderStatus(session, id, to, body.reason)
+    const result = await transitionOrderStatus(session, id, to, body.reason, body.expectedUpdatedAt)
     return NextResponse.json(result)
   } catch (e) {
     if (e instanceof OrderError) {

@@ -1,5 +1,7 @@
 'use client'
 
+import { InvoiceReports } from '@/components/reports/invoice-report'
+
 import { Modal } from '@/components/ui/modal'
 
 import { useState, useTransition, useEffect, useCallback } from 'react'
@@ -98,11 +100,11 @@ export function CashierWorkspace({ session, board, branchName, invoices, product
     <main className="w-full p-4 lg:p-6">
       {error && <p role="alert" className="mb-4 rounded border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</p>}
       {logoutError && <p role="alert" className="mb-4 rounded border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{logoutError}</p>}
-      {tab === 'pos' && <div className="flex flex-col gap-5"><PosCheckout catalog={catalog} /><InvoiceBoard key="pos" invoices={invoices} products={products} defaultTab="open" workspace /></div>}
+      {tab === 'pos' && <div className="flex flex-col gap-5"><PosCheckout catalog={catalog} /><InvoiceBoard cashierId={session.id} key="pos" invoices={invoices} products={products} defaultTab="open" workspace /></div>}
       {tab === 'tables' && <div className="flex flex-col gap-5"><TablesSidebar catalog={catalog} invoices={invoices} openOrders={openOrders} /></div>}
-      {tab === 'open' && <InvoiceBoard key="open" invoices={invoices} products={products} defaultTab="open" />}
-      {tab === 'paid' && <InvoiceBoard key="paid" invoices={invoices} products={products} defaultTab="paid" />}
-      {tab === 'cancelled' && <InvoiceBoard key="cancelled" invoices={invoices} products={products} defaultTab="cancelled" />}
+      {tab === 'open' && <InvoiceBoard cashierId={session.id} key="open" invoices={invoices} products={products} defaultTab="open" />}
+      {tab === 'paid' && (session.role === 'cashier' ? <InvoiceReports key="paid" kind="paid" thermal cashierId={session.id} /> : <InvoiceBoard cashierId={session.id} key="paid" invoices={invoices} products={products} defaultTab="paid" />)}
+      {tab === 'cancelled' && (session.role === 'cashier' ? <InvoiceReports key="cancelled" kind="cancelled" thermal cashierId={session.id} /> : <InvoiceBoard cashierId={session.id} key="cancelled" invoices={invoices} products={products} defaultTab="cancelled" />)}
       {tab === 'balances' && <SharedFloatPanel summary={sharedFloat} cashierId={session.id} />}
       {tab === 'shifts' && <div className="flex flex-col gap-5"><CashierDashboard session={session} board={board} branchName={branchName} compact /><ShiftHistory board={board} /></div>}
     </main>

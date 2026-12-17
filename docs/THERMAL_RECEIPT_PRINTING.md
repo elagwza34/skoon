@@ -1,6 +1,6 @@
 # Xprinter XP-80TS receipt printing
 
-The cashier receipt uses the browser print path and is formatted for 80 mm thermal paper. The printable receipt body is 72 mm wide, leaving 4 mm on each side for common XP-80TS hardware margins. The application does not send data directly to the printer and does not print on page load or refresh.
+The cashier receipt uses the browser print path and is formatted for 80 mm thermal paper. The printable receipt body is 71.5 mm wide, leaving 4.25 mm on each side for common XP-80TS hardware margins. The application does not send data directly to the printer and does not print on page load or refresh.
 
 ## Windows 10 setup
 
@@ -20,6 +20,12 @@ For a dedicated cashier workstation, start Chrome with the installed XP-80TS set
 ```
 
 `--kiosk-printing` makes Chrome submit print jobs to the default printer without showing the print preview. It is a Chrome workstation configuration, not something the web app can or should bypass with JavaScript. Test the exact driver, paper size, and cashier account after Windows or driver updates.
+
+## Copies and recovery
+
+The cashier submits one receipt document per action. For the two-copy workflow, configure **one** copy multiplier on the cashier workstation. Use two copies in the active Chrome print profile with a single driver copy, or two driver copies with a single browser copy if the installed kiosk setup supports that. Verify the effective setting with a controlled test. Avoid setting both to two. The web app cannot read or enforce these settings.
+
+A long invoice may span multiple sheets. Preview should show each item once per document. If confirmation is missing, inspect the printer and Windows queue before intentionally printing again. Closing the dialog, cancelling, or receiving a browser event does not establish that paper was printed. There is no automatic resubmission.
 
 ## Operational checks
 

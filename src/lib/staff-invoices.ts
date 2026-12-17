@@ -19,6 +19,8 @@ import { createHash } from 'node:crypto'
 export class InvoiceError extends Error { constructor(message: string, readonly status = 400) { super(message); this.name = 'InvoiceError' } }
 
 export type InvoiceRow = {
+  managerCancellation?: boolean; updatedAt?: string; waiterId?: string | null; waiter?: string | null; replacements?: { id: string; name: string }[]
+  discountKnown?: boolean
   id: string; number: string; createdAt: string; branch: string; branchId?: string; table: string; creator: string | null; cashier: string | null
   status: string; paymentStatus: string; orderType?: string; notes?: string | null; discountType?: 'percentage' | 'amount' | null; discountValue?: string; subtotal: string; itemDiscount?: string; discountEligibleBase?: string; discount: string; tax: string; total: string; paid: string; remaining: string
   cancelledAt: string | null; cancelReason: string | null; isArchived: boolean
@@ -71,21 +73,29 @@ function percentage(value: unknown): bigint {
 }
 function discountKind(value: string | null | undefined): DiscountKind { return value === 'percentage' || value === 'amount' ? value : 'none' }
 function discountValue(kind: DiscountKind, value: unknown): bigint { return kind === 'none' ? 0n : kind === 'percentage' ? percentage(value) : cents(value) }
-export async function getCashierInvoices(session: StaffSession, range: { from?: Date; to?: Date; branchId?: bigint; orderId?: bigint } = {}): Promise<InvoiceRow[]> {
+export async function getCashierInvoices(session: StaffSession, range: { openOnly?: boolean; from?: Date; to?: Date; branchId?: bigint; orderId?: bigint } = {}): Promise<InvoiceRow[]> {
+  if (!hasAtLeast(session.role, ROLE.CASHIER) || (session.role !== ROLE.OWNER && !session.branchId)) throw new InvoiceError('غير مصرح بعرض الفواتير', 403)
   const scope = session.role === ROLE.OWNER ? (range.branchId ? { branchId: range.branchId } : {}) : { branchId: BigInt(session.branchId as string) }
   const createdAt = range.from || range.to ? { ...(range.from ? { gte: range.from } : {}), ...(range.to ? { lte: range.to } : {}) } : undefined
-  const orders = await prisma.order.findMany({ where: { ...scope, ...(range.orderId ? { id: range.orderId } : {}), ...(createdAt ? { createdAt } : {}) }, orderBy: { createdAt: 'desc' }, ...(range.orderId ? { take: 1 } : {}),
-      select: { id: true, branchId: true, orderNumber: true, createdAt: true, cancelledAt: true, cancelReason: true, status: true, paymentStatus: true, orderType: true, notes: true, discountType: true, discountValue: true, itemsSubtotal: true, itemDiscountAmount: true, discountEligibleBase: true, discountAmount: true, taxAmount: true, total: true,
+  const replacements = session.role === ROLE.CASHIER && session.branchId && (range.openOnly || range.orderId) ? await prisma.user.findMany({
+    where: { branchId: BigInt(session.branchId), isActive: true, deletedAt: null, role: { slug: ROLE.WAITER },
+      OR: [{ employeeProfile: null }, { employeeProfile: { employmentStatus: 'active', archivedAt: null } }],
+      cashierShifts: { some: { status: 'open', branchId: BigInt(session.branchId) } } },
+    select: { id: true, name: true }, orderBy: { name: 'asc' },
+  }) : undefined
+  const orders = await prisma.order.findMany({ where: { ...scope, ...(range.openOnly ? { status: { not: 'cancelled' }, paymentStatus: { in: ['unpaid', 'partial'] } } : {}), ...(range.orderId ? { id: range.orderId } : {}), ...(createdAt ? { createdAt } : {}) }, orderBy: { createdAt: 'desc' }, ...(range.orderId ? { take: 1 } : {}),
+      select: { id: true, branchId: true, orderNumber: true, updatedAt: true, responsibleWaiterId: true, responsibleWaiter: { select: { name: true } }, createdAt: true, cancelledAt: true, cancelReason: true, status: true, paymentStatus: true, orderType: true, notes: true, discountType: true, discountValue: true, itemsSubtotal: true, itemDiscountAmount: true, discountEligibleBase: true, discountAmount: true, taxAmount: true, total: true,
         branch: { select: { name: true } }, cafeTable: { select: { number: true } }, createdBy: { select: { name: true } },
         isArchived: true,
         items: { where: { isVoided: false }, orderBy: { id: 'asc' }, select: { id: true, productId: true, productVariantId: true, productName: true, quantity: true, unitPrice: true, lineTotal: true, discountType: true, discountValue: true, discountAmount: true, eligibleForInvoiceDiscount: true, notes: true, updatedAt: true, preparedQuantity: true, servedQuantity: true, optionsSnapshot: true, productVariantSnapshot: true, productVariant: { select: { values: { select: { value: { select: { label: true, attribute: { select: { sortOrder: true } } } } } } } } } },
-      payments: { where: { status: 'completed' }, select: { id: true, method: true, amount: true, createdAt: true, paidBy: { select: { name: true } } } },
+      payments: { where: { status: 'completed' }, orderBy: { id: 'asc' }, select: { id: true, method: true, amount: true, createdAt: true, paidBy: { select: { name: true } } } },
     },
   })
   return orders.map((o) => {
-    const paid = o.payments.reduce((sum, p) => sum + Number(p.amount), 0)
-    return { id: o.id.toString(), number: o.orderNumber, createdAt: o.createdAt.toISOString(), branch: o.branch.name, branchId: o.branchId?.toString(), table: o.orderType === 'takeaway' ? 'تيك أواي' : o.cafeTable.number, creator: o.createdBy?.name ?? null, cashier: o.payments.length > 0 ? o.payments[o.payments.length - 1]?.paidBy?.name ?? null : null, orderType: o.orderType, notes: o.notes, discountType: o.discountType === 'percentage' || o.discountType === 'amount' ? o.discountType : null, discountValue: Number(o.discountValue).toFixed(2),
-      status: o.status, paymentStatus: isInvoiceSettled(Number(o.total), paid) ? 'paid' : o.paymentStatus, subtotal: Number(o.itemsSubtotal).toFixed(2), itemDiscount: Number(o.itemDiscountAmount).toFixed(2), discountEligibleBase: Number(o.discountEligibleBase).toFixed(2), discount: Number(o.discountAmount).toFixed(2), tax: Number(o.taxAmount).toFixed(2),     total: Number(o.total).toFixed(2), paid: paid.toFixed(2), remaining: Math.max(0, Number(o.total) - paid).toFixed(2), cancelledAt: o.cancelledAt?.toISOString() ?? null, cancelReason: o.cancelReason ?? null, isArchived: o.isArchived,
+    const paid = o.payments.reduce((sum, p) => sum.plus(p.amount), o.total.minus(o.total))
+    return { id: o.id.toString(), managerCancellation: session.role === ROLE.MANAGER && ['new','preparing'].includes(o.status) && o.paymentStatus === 'unpaid' && !o.payments.length, updatedAt: o.updatedAt.toISOString(), waiterId: o.responsibleWaiterId, waiter: o.responsibleWaiter?.name, replacements: o.paymentStatus === 'unpaid' && !o.payments.length ? replacements : undefined,
+      discountKnown: o.itemsSubtotal.minus(o.discountAmount).plus(o.taxAmount).equals(o.total) && o.discountAmount.gte(o.itemDiscountAmount), number: o.orderNumber, createdAt: o.createdAt.toISOString(), branch: o.branch.name, branchId: o.branchId?.toString(), table: o.orderType === 'takeaway' ? 'تيك أواي' : o.cafeTable.number, creator: o.createdBy?.name ?? null, cashier: o.payments.length > 0 ? o.payments[o.payments.length - 1]?.paidBy?.name ?? null : null, orderType: o.orderType, notes: o.notes, discountType: o.discountType === 'percentage' || o.discountType === 'amount' ? o.discountType : null, discountValue: Number(o.discountValue).toFixed(2),
+      status: o.status, paymentStatus: paid.gt(0) && paid.gte(o.total) ? 'paid' : o.paymentStatus, subtotal: Number(o.itemsSubtotal).toFixed(2), itemDiscount: Number(o.itemDiscountAmount).toFixed(2), discountEligibleBase: Number(o.discountEligibleBase).toFixed(2), discount: Number(o.discountAmount).toFixed(2), tax: Number(o.taxAmount).toFixed(2),     total: Number(o.total).toFixed(2), paid: paid.toFixed(2), remaining: paid.gte(o.total) ? '0.00' : o.total.minus(paid).toFixed(2), cancelledAt: o.cancelledAt?.toISOString() ?? null, cancelReason: o.cancelReason ?? null, isArchived: o.isArchived,
       items: o.items.map((i) => {
         const relationLabels = orderedVariantLabels(i.productVariant?.values.map((entry) => entry.value) ?? [])
         const variantLabels = i.productVariantId || i.productVariantSnapshot ? resolveVariantLabels(relationLabels, i.productVariantSnapshot) : []
@@ -152,6 +162,7 @@ export async function editOpenInvoice(session: StaffSession, orderIdRaw: string,
     if (!locked || locked.status === 'cancelled') throw new InvoiceError('Invoice is not editable', 409)
     const existingPaid = await tx.payment.aggregate({ where: { orderId, status: 'completed' }, _sum: { amount: true } })
     if (isInvoiceSettled(Number(locked.total), Number(existingPaid._sum.amount ?? 0))) throw new InvoiceError('A paid invoice cannot be edited', 409)
+    let discountChanged = false
     let financials: { discountType: DiscountKind; discountValue: bigint; notes: string | null } | null = null
     if (parsed.data.action === 'add') {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('order-item-adjustment:' || ${orderIdRaw}))`
@@ -263,10 +274,11 @@ export async function editOpenInvoice(session: StaffSession, orderIdRaw: string,
       await tx.financialOperation.create({ data: { branchId: order.branchId, actorId: session.id, operationType, idempotencyKey: d.idempotencyKey, fingerprint, result: { orderId: orderIdRaw, orderItemId: d.orderItemId, action: 'item_config' } } })
 
     } else if (parsed.data.action === 'line_discount') {
-      const item = await tx.orderItem.findFirst({ where: { id: BigInt(parsed.data.orderItemId), orderId, isVoided: false }, select: { id: true } })
+      const item = await tx.orderItem.findFirst({ where: { id: BigInt(parsed.data.orderItemId), orderId, isVoided: false }, select: { id: true, discountType: true, discountValue: true } })
       if (!item) throw new InvoiceError('Invoice item not found', 404)
       const kind = parsed.data.discountType
       const value = discountValue(kind, parsed.data.discountValue)
+      discountChanged = discountKind(item.discountType) !== kind || discountValue(kind, item.discountValue) !== value
       await tx.orderItem.update({ where: { id: item.id }, data: { discountType: kind === 'none' ? null : kind, discountValue: kind === 'amount' ? centsText(value) : value.toString(), eligibleForInvoiceDiscount: parsed.data.eligibleForInvoiceDiscount } })
     } else {
       const financial = parsed.data as { action: 'financials'; discountType: 'percentage' | 'amount' | 'none'; discountValue: string | number; notes?: string | null }
@@ -275,6 +287,7 @@ export async function editOpenInvoice(session: StaffSession, orderIdRaw: string,
     }
     const invoiceKind = financials?.discountType ?? discountKind(locked.discount_type)
     const invoiceValue = financials?.discountValue ?? discountValue(invoiceKind, locked.discount_value)
+    if (financials) discountChanged = discountKind(locked.discount_type) !== invoiceKind || discountValue(invoiceKind, locked.discount_value) !== invoiceValue
     let result
     try {
       result = await recalculateOpenOrderInvoice(tx, orderId, invoiceKind, invoiceValue, locked.tax_rate)
@@ -285,7 +298,7 @@ export async function editOpenInvoice(session: StaffSession, orderIdRaw: string,
     const paidCents = BigInt(Math.round(Number(existingPaid._sum.amount ?? 0) * 100))
     if (total < paidCents) throw new InvoiceError('الإجمالي أقل من المحصل؛ يلزم تصحيح مالي مصرح', 409)
     await tx.order.update({ where: { id: orderId }, data: { itemsSubtotal: centsText(calculated.subtotalCents), itemDiscountAmount: centsText(calculated.itemDiscountCents), discountEligibleBase: centsText(calculated.eligibleBaseCents), discountAmount: centsText(calculated.itemDiscountCents + calculated.invoiceDiscountCents), taxAmount: centsText(tax), total: centsText(total), paymentStatus: paidCents > 0n ? (total === paidCents ? 'paid' : 'partial') : 'unpaid', ...(financials ? { discountType: financials.discountType === 'none' ? null : financials.discountType, discountValue: financials.discountType === 'amount' ? centsText(financials.discountValue) : financials.discountValue.toString(), notes: financials.notes } : {}) } })
-    await tx.auditLog.create({ data: { userId: session.id, branchId: order.branchId, action: 'invoice.edit', entityType: 'order', entityId: orderId, newValues: { action: parsed.data.action, subtotal: centsText(calculated.subtotalCents), itemDiscount: centsText(calculated.itemDiscountCents), invoiceDiscount: centsText(calculated.invoiceDiscountCents), total: centsText(total) } } })
+    await tx.auditLog.create({ data: { userId: session.id, branchId: order.branchId, action: 'invoice.edit', entityType: 'order', entityId: orderId, newValues: { action: parsed.data.action, discountChanged, orderItemId: parsed.data.action === 'line_discount' ? parsed.data.orderItemId : null, subtotal: centsText(calculated.subtotalCents), itemDiscount: centsText(calculated.itemDiscountCents), invoiceDiscount: centsText(calculated.invoiceDiscountCents), total: centsText(total) } } })
     if (parsed.data.action === 'add') {
       // If the order was already marked ready, newly added items need kitchen
       // preparation — revert to preparing so the new lines are not silently

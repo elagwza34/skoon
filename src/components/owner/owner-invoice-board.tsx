@@ -1,5 +1,7 @@
 'use client'
 
+import { InvoiceReports, HistoricalDetails } from '@/components/reports/invoice-report'
+
 import { Modal } from '@/components/ui/modal'
 
 import { useState, useTransition, useMemo, useEffect } from 'react'
@@ -140,7 +142,7 @@ export function OwnerInvoiceBoard({ invoices, session, debtWorkspace }: {
               {preset === 'day' ? 'اليوم' : preset === 'week' ? 'آخر ٧ أيام' : preset === 'month' ? 'الشهر الحالي' : 'كل التاريخ'}
             </Button>
           ))}
-          {!showDebts && tab === 'paid' && <Button size="sm" variant="outline" disabled={!!range.error} onClick={exportPaidToExcel}>تصدير إكسيل (مدفوعة)</Button>}
+          {!showDebts && tab === 'paid' && <Button size="sm" variant="outline" disabled={!!range.error} onClick={exportPaidToExcel}>CSV حسب تاريخ الإنشاء</Button>}
         </div>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <div className="grid grid-cols-2 gap-2">
@@ -164,6 +166,7 @@ export function OwnerInvoiceBoard({ invoices, session, debtWorkspace }: {
         {range.error && <p id="invoice-range-error" role="alert" className="mt-2 text-destructive">{range.error}</p>}
       </div>
       {notice && <p role="status" className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">{notice}</p>}
+      {!showDebts && (tab === 'paid' || tab === 'cancelled') && <details className="mb-4"><summary className="cursor-pointer py-2 font-bold">تقارير حسب تاريخ {tab === 'paid' ? 'الدفع' : 'الإلغاء'} · استخراج Excel وطباعة التقرير</summary><InvoiceReports key={tab} kind={tab} /></details>}
       {showDebts ? (
         <OwnerInvoiceDebtReport invoices={localInvoices.map(invoice => ({ ...invoice, debt: localDebts?.[invoice.id] }))} range={range} />
       ) : <>
@@ -197,17 +200,19 @@ export function OwnerInvoiceBoard({ invoices, session, debtWorkspace }: {
               <div key={invoice.id} className="overflow-hidden rounded-xl border border-border bg-card transition-all">
                 <button
                   onClick={(event) => { event.stopPropagation(); toggleExpand(invoice.id) }}
-                  className={`w-full border-b border-border/50 p-3 text-right transition-colors hover:bg-muted/50 ${isOpen ? 'bg-muted/40 border-primary/50' : ''} flex items-center justify-between`}
+                  className={`w-full border-b border-border/50 p-3 text-right transition-colors hover:bg-muted/50 ${isOpen ? 'bg-muted/40 border-primary/50' : ''} flex flex-wrap items-center justify-between gap-2`}
                 >
                   <div className="flex items-center gap-2">
-                    <div className="flex justify-between gap-3 w-full min-w-0">
+                    <div className="flex flex-wrap justify-between gap-3 w-full min-w-0">
                       <strong className="truncate">{invoice.number}</strong>
+                      <span>قبل الخصم {money(invoice.subtotal)}</span>
+                      <b className="text-primary">قيمة الخصم {invoice.discountKnown === false ? 'غير متاح' : money(invoice.discount)}</b>
                       <span className="font-bold">{money(invoice.total)}</span>
                       <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={14} className="shrink-0 text-muted-foreground" />
                     </div>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-                    <span>{invoice.creator ?? '—'} · {dateTime(invoice.createdAt)}</span>
+                    <span>{invoice.creator ?? '—'} · {dateTime(invoice.createdAt)} · الكاشير {invoice.cashier ?? '—'} · الويتر {invoice.waiter ?? '—'} · {invoice.payments.map(p=>p.method).join(' + ')}</span>
                     <span>{invoice.table ? `طاولة ${invoice.table}` : 'تيك أواي'} · المتبقي {money(invoice.remaining)}</span>
                     {debt && <span>مديونية على {debt.debtorName}</span>}
                     <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 border border-border/50">
@@ -218,6 +223,7 @@ export function OwnerInvoiceBoard({ invoices, session, debtWorkspace }: {
                 </button>
                 {isOpen && (
                   <CardContent className="border-t border-border p-3 text-right bg-card">
+                    <HistoricalDetails key={invoice.id} id={invoice.id} />
                     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 text-sm">
                       <div><span className="text-[11px] text-muted-foreground block">الطاولة</span><span className="text-foreground">{invoice.table ? `طاولة ${invoice.table}` : 'تيك أواي'}</span></div>
                       <div><span className="text-[11px] text-muted-foreground block">المنشئ</span><span className="text-foreground">{invoice.creator ?? '—'}</span></div>

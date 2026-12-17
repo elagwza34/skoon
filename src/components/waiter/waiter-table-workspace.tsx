@@ -12,6 +12,7 @@ import { Input } from '@/components/ui/input'
 import { formatCurrency } from '@/lib/format'
 import type { WaiterWorkspace } from '@/lib/staff-waiter'
 import { isActiveTableOrder, canManageTableOrder, mayAppendToOrder } from '@/lib/table-order-policy'
+import { OrderActions } from '@/components/cashier/order-actions'
 import type { InvoiceRow } from '@/lib/staff-invoices'
 import { parseOrderItemQuantity } from '@/lib/order-item-quantity'
 import gsap from 'gsap'
@@ -403,7 +404,9 @@ export function WaiterTableWorkspace({ workspace, table, invoices = [] }: { work
           <p className="text-xs text-muted-foreground mt-2">يplat تتطلب نادلاً في نفس الفرع مع وردية نشطة</p>
         </section>}
 
-        {tab === 'order' && order && order.paymentStatus !== 'paid' && order.items.every((item) => item.servedQty === 0 && !item.preparationStartedAt) && !isReadOnly && <section className="rounded border border-destructive/20 bg-destructive/5 p-4 space-y-3">
+        {tab === 'order' && order && role === 'cashier' && invoices.filter(i => i.id === order.id).map(invoice =>
+          <OrderActions key={invoice.updatedAt} invoice={invoice} disabled={busy} onDone={setNotice} />)}
+        {tab === 'order' && role !== 'cashier' && order && order.paymentStatus !== 'paid' && order.items.every((item) => item.servedQty === 0 && !item.preparationStartedAt) && !isReadOnly && <section className="rounded border border-destructive/20 bg-destructive/5 p-4 space-y-3">
           <h2 className="font-bold text-destructive">حذف الطلب نهائياً</h2>
           <p className="text-sm text-destructive/70">سيتم إرجاع حجوزات المخزون للمخزون ولا يمكن استعادة الطلب بعد الحذف.</p>
           <div className="flex flex-wrap gap-2 items-center">

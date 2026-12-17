@@ -2768,13 +2768,12 @@ test('table management: paid orders cannot be cancelled via status transition', 
   // but transitionOrderStatus blocks cancelled when paymentStatus === 'paid'.
   assert.equal(canTransitionOrder('new', 'cancelled'), true)
   assert.equal(canTransitionOrder('preparing', 'cancelled'), true)
-  assert.equal(canTransitionOrder('served', 'cancelled'), false)
+  assert.equal(canTransitionOrder('served', 'cancelled'), true)
   assert.equal(canTransitionOrder('cancelled', 'cancelled'), false)
 })
 
-test('table management: served and cancelled are terminal — table released', () => {
-  // Once served or cancelled, no further status transitions are legal,
-  // so the table becomes AVAILABLE.
+test('table management: served and cancelled cannot restart preparation', () => {
+  // Served orders remain occupied until payment or authorized cancellation.
   assert.equal(canTransitionOrder('served', 'new'), false)
   assert.equal(canTransitionOrder('served', 'preparing'), false)
   assert.equal(canTransitionOrder('served', 'ready'), false)
@@ -2881,7 +2880,7 @@ test('batch3 part B: status transition new→preparing requires kitchen dispatch
   assert.equal(canTransitionOrder('new', 'preparing'), true)
   assert.equal(canTransitionOrder('preparing', 'ready'), true)
   assert.equal(canTransitionOrder('ready', 'served'), true)
-  assert.equal(canTransitionOrder('served', 'cancelled'), false)
+  assert.equal(canTransitionOrder('served', 'cancelled'), true)
 })
 
 test('batch3 part B: cancelled orders cannot enter preparation', () => {

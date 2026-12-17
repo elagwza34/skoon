@@ -181,29 +181,31 @@
  * independent while preventing the cashier workspace, modal chrome, and
  * navigation from appearing on a receipt. */
 @media print {
-  body.skoon-thermal-printing {
-    background: #fff !important;
-    color: #000 !important;
+  /* Hidden rows still paginate. Keep only the single receipt snapshot in flow. */
+  body.skoon-thermal-printing > :not([data-thermal-target]) {
+    display: none !important;
   }
 
-  body.skoon-thermal-printing * {
-    visibility: hidden !important;
-  }
-
-  body.skoon-thermal-printing [data-thermal-receipt],
-  body.skoon-thermal-printing [data-thermal-receipt] * {
-    visibility: visible !important;
+  body.skoon-thermal-printing,
+  body.skoon-thermal-printing [data-thermal-target] {
+    display: block !important;
+    position: static !important;
+    inset: auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: white !important;
+    color: black !important;
   }
 
   body.skoon-thermal-printing [data-thermal-receipt] {
-    position: absolute !important;
-    top: 0 !important;
-    right: auto !important;
-    left: 50% !important;
+    position: static !important;
     width: var(--thermal-content-width, 71.5mm) !important;
     max-width: var(--thermal-content-width, 71.5mm) !important;
     min-height: 0 !important;
-    margin: 0 !important;
+    margin: 0 auto !important;
     padding: 1mm 0 0 !important;
     overflow: visible !important;
     box-shadow: none !important;
@@ -214,20 +216,6 @@
     line-height: 1.45 !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
-    transform: translateX(-50%) !important;
-  }
-
-  /* The screen preview deliberately scrolls inside a capped dialog. Undo those
-   * constraints only for print so a continuous-roll receipt is never clipped. */
-  body.skoon-thermal-printing [data-thermal-receipt-shell],
-  body.skoon-thermal-printing [data-thermal-receipt-scroll] {
-    display: block !important;
-    height: auto !important;
-    max-height: none !important;
-    min-height: 0 !important;
-    overflow: visible !important;
-    padding: 0 !important;
-    background: #fff !important;
   }
 
   body.skoon-thermal-printing .receipt-logo {
@@ -252,7 +240,7 @@
 
   body.skoon-thermal-printing [data-thermal-receipt] header,
   body.skoon-thermal-printing [data-thermal-receipt] footer,
-  body.skoon-thermal-printing [data-thermal-receipt] > div,
+  body.skoon-thermal-printing .receipt-summary,
   body.skoon-thermal-printing .receipt-notes,
   body.skoon-thermal-printing .receipt-metadata,
   body.skoon-thermal-printing .receipt-cancellation {

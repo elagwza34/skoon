@@ -34,9 +34,33 @@ export async function GET(request: Request) {
   const session = await getStaffSession()
   if (!session) return NextResponse.json({ error: 'غير مصرح', status: 401 }, { status: 401 })
 
-  // Waiters cannot access invoices
-  if (session.role === 'waiter') return NextResponse.json({ error: 'غير مصرح — الوصول للفواتير للكاشير فقط', status: 403 }, { status: 403 })
+  // Legacy CSV and historical reports share the session guard.
+  if (!['owner','cashier','manager'].includes(session.role) || (session.role !== 'owner' && !session.branchId)) return NextResponse.json({ error: 'غير مصرح — الوصول للفواتير للكاشير فقط', status: 403 }, { status: 403 })
   const search = new URL(request.url).searchParams
+  if (search.has('report') || search.has('detail') || search.has('receipt')) {
+    const { invoiceReport, reportDetail, ReportError, authorizeInvoiceReport } = await import('@/lib/invoice-report')
+    const headers = { 'cache-control': 'private, no-store' }
+    try {
+      authorizeInvoiceReport(session, search.get('report') ?? 'paid')
+      if (search.has('detail')) return NextResponse.json(await reportDetail(session,search.get('detail')!),{headers})
+      if (search.has('receipt')) {
+        const id = search.get('receipt')!
+        const detail = await reportDetail(session,id)
+        if (detail.status !== 'مدفوعة') throw new ReportError('الفاتورة غير مدفوعة')
+        return NextResponse.json((await getCashierInvoices(session,{orderId:BigInt(id)}))[0],{headers})
+      }
+      const result = await invoiceReport(session,search)
+      if (result.filters.format === 'json') return NextResponse.json(result,{headers})
+      const { workbook, printReport } = await import('@/lib/invoice-report-export')
+      if (result.filters.format === 'print') return new Response(printReport(result),{headers:{...headers,'content-type':'text/html; charset=utf-8'}})
+      const kind = {paid:'Paid_Invoices',cancelled:'Cancelled_Invoices',discount:'Discount_Report'}[result.filters.report]
+      return new Response(new Uint8Array(workbook(result)),{headers:{...headers,
+        'content-type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'content-disposition':'attachment; filename="SOKOON_'+kind+'_'+result.from+'_to_'+result.to+'.xlsx"'}})
+    } catch (error) {
+      return NextResponse.json({error:error instanceof ReportError ? error.message : 'تعذر استخراج التقرير. حاول بفترة أقصر.'},{status:error instanceof ReportError ? error.status : 500,headers})
+    }
+  }
   if (search.get('format') !== 'csv') return NextResponse.json({ error: 'تنسيق غير مدعوم', status: 400 }, { status: 400 })
   const fromDate = search.get('from')
   const toDate = search.get('to')
@@ -76,7 +100,7 @@ export async function GET(request: Request) {
   const csvCell = (value: string | number) => {
     const text = String(value)
     if (/^-?\d+(\.\d+)?$/.test(text)) return text
-    return `"${text.replace(/"/g, '""')}"`
+    return `"${/^[\s]*[=+@-]/.test(text) ? "\u0027" : ""}${text.replace(/"/g, '""')}"`
   }
 
   const lines = [

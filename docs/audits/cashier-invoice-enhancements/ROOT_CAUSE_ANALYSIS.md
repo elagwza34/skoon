@@ -1,0 +1,5 @@
+# ROOT CAUSE ANALYSIS
+
+src/components/waiter/waiter-table-workspace.tsx exposes DELETE /api/staff/orders/[id]/delete for untouched orders. staff-orders.ts deleteOrderSafely authorizes responsible waiter or manager only. This is a different operation from cancellation. The table has no ordinary cancellation control. Reassignment UI and staff-waiter-operations.ts reassignOrderResponsibility both require manager and exclude served.
+
+src/components/cashier/invoice-board.tsx limits cancellation to new/preparing with zero completed payments. POST /api/staff/orders/[id]/status delegates to transitionOrderStatus whose TRANSITIONS omits ready and served cancellation. Cashier ownership is not checked there. Assignment alone does not block a new unpaid order through this API. Paid-only guard misses partial/pending states. Preparation waste passes full item quantity even after partial service. Dispatch and whole-order serving check waiter identity before locking but need a locked recheck. No production RLS or live reproduction claimed.

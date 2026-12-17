@@ -18,8 +18,8 @@ import { centsText, invoiceDiscountKind, invoiceDiscountValue, recalculateOpenOr
  *
  * STATUS MODEL (lowercase, matches the public-order writer and the UI labels):
  *   new → preparing → ready → served   (happy path)
- *   new / preparing → cancelled        (before it leaves the kitchen)
- * `served` and `cancelled` are terminal.
+ *   pending through served → cancelled under the unpaid cancellation policy.
+ * Only the cashier can cancel ready or served orders.
  *
  * SECURITY: every transition is (a) branch-scoped to the caller, (b) gated by a
  * minimum role, and (c) appended to `order_status_history` in the SAME
@@ -48,8 +48,8 @@ const TRANSITIONS: Record<OrderStatus, Partial<Record<OrderStatus, RoleSlug>>> =
   pending: { new: ROLE.WAITER, cancelled: ROLE.WAITER },
   new: { preparing: ROLE.KITCHEN, cancelled: ROLE.CASHIER },
   preparing: { ready: ROLE.KITCHEN, cancelled: ROLE.CASHIER },
-  ready: { served: ROLE.WAITER },
-  served: {},
+  ready: { served: ROLE.WAITER, cancelled: ROLE.CASHIER },
+  served: { cancelled: ROLE.CASHIER },
   cancelled: {},
 }
 
@@ -427,6 +427,28 @@ export async function editWaiterOrder(session: StaffSession, orderIdRaw: string,
   })
 }
 
+/** Keep the cashier's authorization valid through the order mutation. */
+export async function lockCashierAccount(tx: import('@prisma/client').Prisma.TransactionClient, session: StaffSession, branchId: bigint) {
+  const rows = await tx.$queryRaw<{ id: string }[]>`
+    SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id
+    WHERE u.id = ${session.id}::uuid AND u.is_active AND u.deleted_at IS NULL
+      AND u.branch_id = ${branchId} AND r.slug = 'cashier'
+    FOR SHARE OF u`
+  if (!rows.length) throw new OrderError('الحساب غير متاح', 403)
+  const profile = await tx.employeeProfile.findUnique({ where: { userId: session.id }, select: { employmentStatus: true, archivedAt: true } })
+  if (profile && (profile.employmentStatus !== 'active' || profile.archivedAt)) throw new OrderError('الحساب غير متاح',403)
+}
+
+/** Call with the order row locked. Debt assignments do not post a payment. */
+export async function requireUnpaidOrder(tx: import('@prisma/client').Prisma.TransactionClient, orderId: bigint, paymentStatus: string) {
+  const evidence = await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: {
+    payments: { where: { status: { notIn: ['failed', 'cancelled'] } }, take: 1, select: { id: true } },
+    refunds: { take: 1, select: { id: true } },
+  } })
+  if (paymentStatus !== 'unpaid' || evidence.payments.length || evidence.refunds.length)
+    throw new OrderError('توجد دفعة أو تسوية مرتبطة بالطلب. راجع المدفوعات أو مسار الاسترداد أولاً.', 409)
+}
+
 /**
  * Move an order to `to`, enforcing branch scope, legal transition, and role
  * authority, and recording the change in `order_status_history` atomically.
@@ -436,6 +458,7 @@ export async function transitionOrderStatus(
   orderId: string,
   toRaw: string,
   reasonRaw?: unknown,
+  expectedUpdatedAt?: unknown,
 ) {
   // Owners monitor waiter operations but never perform their state changes.
   if (session.role === ROLE.OWNER) throw new OrderError('Owner waiter monitoring is read-only', 403)
@@ -444,8 +467,8 @@ export async function transitionOrderStatus(
   if (!parsed.success) throw new OrderError('Invalid target status', 400)
   const to = parsed.data
   const reason = cancelReasonSchema.safeParse(reasonRaw)
-  if (!reason.success) throw new OrderError('Invalid cancellation reason', 400)
-  if (to === 'cancelled' && !reason.data) throw new OrderError('A cancellation reason is required', 400)
+  if (!reason.success) throw new OrderError('أدخل سبب الإلغاء من ٣ إلى ٢٥٥ حرفًا.', 400)
+  if (to === 'cancelled' && !reason.data) throw new OrderError('يرجى إدخال سبب الإلغاء.', 400)
 
   const order = await prisma.order.findUnique({
     where: { id: BigInt(orderId) },
@@ -465,6 +488,8 @@ export async function transitionOrderStatus(
   const current = order.status as OrderStatus
   const minRole = TRANSITIONS[current]?.[to]
   if (!minRole) throw new OrderError(`لا يمكن نقل الطلب من "${current}" إلى "${to}"`, 409)
+  if (to === 'cancelled' && ['ready', 'served'].includes(current) && session.role !== ROLE.CASHIER)
+    throw new OrderError('إلغاء الطلب الجاهز أو المقدم للكاشير فقط', 403)
   const waiterMayCancel = to === 'cancelled' && session.role === ROLE.WAITER && (order.responsibleWaiterId === session.id || hasPermission(session.permissions, 'orders.cancel'))
   if (!hasAtLeast(session.role, minRole) && !waiterMayCancel) throw new OrderError('Forbidden', 403)
   // The legacy whole-order "served" endpoint may only be used by the
@@ -473,22 +498,32 @@ export async function transitionOrderStatus(
   if (to === 'served' && session.role === ROLE.WAITER && order.responsibleWaiterId !== session.id) {
     throw new OrderError('Emergency serving must use item serving with an intervention reason', 403)
   }
-  if (to === 'cancelled' && order.paymentStatus === 'paid') throw new OrderError('A paid order must be refunded through the payment correction flow', 409)
+  if (to === 'cancelled' && order.paymentStatus === 'paid') throw new OrderError('لا يمكن إلغاء طلب مدفوع. استخدم مسار الاسترداد.', 409)
 
   await prisma.$transaction(async (tx) => {
     if (activeShift) {
       const shift = await lockAndReadShift(tx, activeShift.id)
       if (!shift || shift.status !== 'open' || shift.cashierId !== session.id || shift.branchId !== order.branchId) throw new OrderError('الوردية لم تعد مفتوحة', 409)
     }
+    if (to === 'cancelled' && session.role === ROLE.CASHIER) await lockCashierAccount(tx,session,order.branchId)
     const lockedRows = await tx.$queryRaw<(DispatchState & { responsible_waiter_id: string | null })[]>`
       SELECT status, branch_id, order_type, payment_status, sent_to_kitchen_at, source, qr_approved_at, responsible_waiter_id FROM orders WHERE id = ${order.id} FOR UPDATE
     `
     const locked = lockedRows[0]
     if (!locked || locked.status !== current) throw new OrderError('Order status changed; refresh and retry', 409)
     if (locked.branch_id !== order.branchId || !staffCanAccessBranch(session, locked.branch_id)) throw new OrderError('Forbidden', 403)
+    if (to === 'served' && session.role === ROLE.WAITER && locked.responsible_waiter_id !== session.id)
+      throw new OrderError('تغير الويتر المسؤول', 409)
+    if (to === 'cancelled') {
+      await requireUnpaidOrder(tx, order.id, locked.payment_status)
+      if (expectedUpdatedAt !== undefined) {
+        const latest = await tx.order.findUniqueOrThrow({ where: { id: order.id }, select: { updatedAt: true } })
+        if (latest.updatedAt.toISOString() !== expectedUpdatedAt) throw new OrderError('تم تغيير الطلب، يرجى التحديث', 409)
+      }
+    }
     if (to === 'preparing' || to === 'ready') requireKitchenDispatch(locked)
     if (to === 'cancelled' && session.role === ROLE.WAITER && locked.responsible_waiter_id !== session.id && !hasPermission(session.permissions, 'orders.cancel')) throw new OrderError('Order responsibility changed; refresh and retry', 409)
-    if (to === 'cancelled' && locked.payment_status === 'paid') throw new OrderError('A paid order must be refunded through the payment correction flow', 409)
+
     // Inventory is deliberately not consumed at acceptance/ready. Preparation
     // attribution starts when the kitchen accepts; service converts the held
     // reservation to immutable consumption. A prepared cancellation becomes
@@ -505,12 +540,16 @@ export async function transitionOrderStatus(
         WHERE order_id = ${order.id} AND is_voided = false
       `
       if (to === 'served') await consumeOrderReservations(tx, order.id, session.id, 'consumption')
-      if (to === 'cancelled' && current === 'new') await releaseOrderReservations(tx, order.id)
-      if (to === 'cancelled' && current === 'preparing') {
-        // With item-level preparation, only lines whose kitchen work started
-        // become cancellation waste; untouched reservations are released.
-        const started = await tx.orderItem.findMany({ where: { orderId: order.id, isVoided: false, preparationStartedAt: { not: null } }, select: { id: true, quantity: true } })
-        if (started.length) await consumeOrderReservations(tx, order.id, session.id, 'waste', reason.data, started.map((item) => ({ orderItemId: item.id, quantity: item.quantity })))
+      if (to === 'cancelled') {
+        // Only started, unserved units become waste. Existing consumption is immutable.
+        const lines = await tx.orderItem.findMany({ where: { orderId: order.id, isVoided: false,
+          OR: [{ preparationStartedAt: { not: null } }, { preparedQuantity: { gt: 0 } }] },
+          select: { id: true, quantity: true, servedQuantity: true, preparedQuantity: true } })
+        const waste = lines.map(line => ({
+          orderItemId: line.id,
+          quantity: (line.preparedQuantity || line.quantity) - line.servedQuantity,
+        })).filter(line => line.quantity > 0)
+        if (waste.length) await consumeOrderReservations(tx, order.id, session.id, 'waste', reason.data, waste)
         await releaseOrderReservations(tx, order.id)
       }
     } catch (error) {
@@ -531,7 +570,17 @@ export async function transitionOrderStatus(
       data: { orderId: order.id, fromStatus: current, toStatus: to, changedById: session.id },
     })
     if (to === 'cancelled') {
-      await tx.auditLog.create({ data: { userId: session.id, branchId: order.branchId, action: 'order.cancel', entityType: 'order', entityId: order.id, newValues: { reason: reason.data } } })
+      const snapshot = await tx.order.findUniqueOrThrow({ where: { id: order.id }, select: {
+        cafeTableId: true, itemsSubtotal: true, discountAmount: true, itemDiscountAmount: true, taxAmount: true, total: true, cancelledAt: true,
+        invoiceDebt: { select: { orderId: true, amount: true } },
+        items: { select: { id: true, servedQuantity: true, reservations: { select: { id: true, status: true } },
+          inventoryTransactions: { select: { id: true, referenceType: true } },
+          wasteEvents: { where: { cause: 'prepared_cancellation' }, select: { id: true } } } },
+      } })
+      const evidence = JSON.parse(JSON.stringify(snapshot, (_, v) => typeof v === 'bigint' ? String(v) : v))
+      await tx.auditLog.create({ data: { userId: session.id, branchId: order.branchId, action: 'order.cancel', entityType: 'order', entityId: order.id,
+        newValues: { ...evidence, reason: reason.data, previousStatus: current, paymentStatus: locked.payment_status,
+          waiterId: locked.responsible_waiter_id, shiftId: activeShift?.id.toString() ?? null } } })
     }
     // Notify the staff who must act on the NEW status (same tx — atomic).
     await emitStatusNotifications(tx, { to, orderId: order.id, branchId: order.branchId, orderNumber: order.orderNumber })
@@ -867,9 +916,10 @@ export async function sendOrderToKitchen(session: StaffSession, orderId: string)
       const shift = await lockAndReadShift(tx, activeShift.id)
       if (!shift || shift.status !== 'open' || shift.cashierId !== session.id || shift.branchId !== order.branchId) throw new OrderError('الوردية لم تعد مفتوحة', 409)
     }
-    const locked = await tx.$queryRaw<{ status: string; payment_status: string; order_type: string; sent_to_kitchen_at: Date | null }[]>`
-      SELECT status, payment_status, order_type, sent_to_kitchen_at FROM orders WHERE id = ${order.id} FOR UPDATE
+    const locked = await tx.$queryRaw<{ status: string; payment_status: string; order_type: string; sent_to_kitchen_at: Date | null; responsible_waiter_id: string | null }[]>`
+      SELECT status, payment_status, order_type, sent_to_kitchen_at, responsible_waiter_id FROM orders WHERE id = ${order.id} FOR UPDATE
     `
+    if (session.role === ROLE.WAITER && locked[0]?.responsible_waiter_id !== session.id) throw new OrderError('تغير الويتر المسؤول', 409)
     if (locked[0]?.status !== 'new') throw new OrderError('Order is no longer dispatchable', 409)
     if (locked[0]?.sent_to_kitchen_at) return
     if (locked[0]?.order_type === 'takeaway' && locked[0]?.payment_status !== 'paid') throw new OrderError('Takeaway payment is not complete', 409)

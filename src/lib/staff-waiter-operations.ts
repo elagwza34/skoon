@@ -1,3 +1,4 @@
+import { lockAndReadShift } from '@/lib/financial-shift-lock'
 import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
 import { activeTableOrderWhere } from '@/lib/table-order-policy'
@@ -6,13 +7,13 @@ import { staffCanAccessBranch, type StaffSession } from '@/lib/session'
 import { getOpenShift } from '@/lib/staff-shifts'
 import { notifyRole, notifyUser } from '@/lib/notifications'
 import { reserveOrderInventory, reserveOrderItemInventory, StockError } from '@/lib/staff-inventory-engine'
-import { OrderError } from '@/lib/staff-orders'
+import { OrderError, requireUnpaidOrder, lockCashierAccount, isOrderStatus } from '@/lib/staff-orders'
 import { centsText, invoiceDiscountKind, invoiceDiscountValue, recalculateOpenOrderInvoice } from '@/lib/invoice-recalculation'
 
 const idSchema = z.string().regex(/^\d+$/)
 const reasonSchema = z.string().trim().min(3).max(255)
 const transferSchema = z.object({ tableId: idSchema, reason: reasonSchema })
-const reassignSchema = z.object({ waiterId: z.string().uuid(), reason: reasonSchema })
+const reassignSchema = z.object({ waiterId: z.string().uuid(), reason: reasonSchema.optional(), expectedUpdatedAt: z.string().datetime().optional(), previousWaiterId: z.string().uuid().nullable().optional() })
 const rejectSchema = z.object({ reason: reasonSchema })
 const handoverSchema = z.object({ recipientWaiterId: z.string().uuid(), notes: z.string().trim().max(500).optional() })
 const tableTransferRequestSchema = z.object({
@@ -258,20 +259,40 @@ export async function rejectQrOrder(session: StaffSession, orderIdRaw: string, i
 }
 
 export async function reassignOrderResponsibility(session: StaffSession, orderIdRaw: string, input: unknown) {
-  if (session.role !== ROLE.MANAGER) throw new OrderError('Manager role required', 403)
+  const cashier = session.role === ROLE.CASHIER
+  if (!cashier && session.role !== ROLE.MANAGER) throw new OrderError('غير مصرح بتغيير الويتر', 403)
   if (!idSchema.safeParse(orderIdRaw).success) throw new OrderError('Order not found', 404)
   const parsed = reassignSchema.safeParse(input); if (!parsed.success) throw new OrderError('Invalid reassignment', 400)
   const orderId = BigInt(orderIdRaw); const preflight = await prisma.order.findUnique({ where: { id: orderId }, select: { branchId: true } }); if (!preflight) throw new OrderError('Order not found', 404)
-  await requireOperationalShift(session, preflight.branchId)
+  const inputData = parsed.data
+  if (!cashier && !inputData.reason) throw new OrderError('سبب التغيير مطلوب', 400)
+  const actor = await requireOperationalShift(session, preflight.branchId)
+  const target = await getOpenShift(inputData.waiterId, preflight.branchId)
+  if (!target || !actor) throw new OrderError('لا توجد وردية مفتوحة', 409)
   return prisma.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<{ branch_id: bigint; status: string; payment_status: string }[]>`SELECT branch_id, status, payment_status FROM orders WHERE id = ${orderId} FOR UPDATE`
+    for (const observed of [actor, target].sort((a,b) => a.id < b.id ? -1 : 1)) {
+      const current = await lockAndReadShift(tx, observed.id)
+      if (!current || current.status !== 'open' || current.branchId !== preflight.branchId || current.cashierId !== observed.cashierId)
+        throw new OrderError('تغيرت الوردية، يرجى التحديث', 409)
+    }
+    if (cashier) await lockCashierAccount(tx, session, preflight.branchId)
+    await tx.$queryRaw`SELECT id FROM users WHERE id = ${inputData.waiterId}::uuid FOR SHARE`
+    const rows = await tx.$queryRaw<{ branch_id: bigint; status: string; payment_status: string; responsible_waiter_id: string | null; updated_at: Date }[]>`SELECT branch_id, status, payment_status, responsible_waiter_id, updated_at FROM orders WHERE id = ${orderId} FOR UPDATE`
     const row = rows[0]; if (!row || !staffCanAccessBranch(session, row.branch_id)) throw new OrderError('Order not found', 404)
-    if (['served', 'cancelled'].includes(row.status) || row.payment_status === 'paid') throw new OrderError('Terminal or paid orders cannot be reassigned', 409)
+    if (row.branch_id !== preflight.branchId || row.responsible_waiter_id === inputData.waiterId ||
+        (cashier && (inputData.previousWaiterId !== row.responsible_waiter_id || inputData.expectedUpdatedAt !== row.updated_at.toISOString())))
+      throw new OrderError('تغير الطلب أو تم اختيار نفس الويتر، يرجى التحديث', 409)
+    if (cashier) {
+      await requireUnpaidOrder(tx, orderId, row.payment_status)
+      const profile = await tx.employeeProfile.findUnique({ where: { userId: inputData.waiterId }, select: { employmentStatus: true, archivedAt: true } })
+      if (profile && (profile.employmentStatus !== 'active' || profile.archivedAt)) throw new OrderError('حساب الويتر غير متاح', 409)
+    }
+    if (!isOrderStatus(row.status) || row.status === 'cancelled' || (!cashier && row.status === 'served') || row.payment_status === 'paid') throw new OrderError('Terminal or paid orders cannot be reassigned', 409)
     await eligibleWaiter(tx, parsed.data.waiterId, row.branch_id)
     await tx.order.update({ where: { id: orderId }, data: { responsibleWaiterId: parsed.data.waiterId } })
-    await tx.orderResponsibilityHistory.create({ data: { orderId, branchId: row.branch_id, assignedToId: parsed.data.waiterId, assignedById: session.id, source: 'manager_reassign', reason: parsed.data.reason } })
+    if (!cashier) await tx.orderResponsibilityHistory.create({ data: { orderId, branchId: row.branch_id, assignedToId: parsed.data.waiterId, assignedById: session.id, source: 'manager_reassign', reason: inputData.reason! } })
     await notifyUser(tx, parsed.data.waiterId, { type: 'order.created', title: 'تم إسناد طلب إليك', orderId })
-    await tx.auditLog.create({ data: { userId: session.id, branchId: row.branch_id, action: 'manager.order_reassign', entityType: 'order', entityId: orderId, newValues: { waiterId: parsed.data.waiterId, reason: parsed.data.reason } } })
+    await tx.auditLog.create({ data: { userId: session.id, branchId: row.branch_id, action: cashier ? 'cashier.order_reassign' : 'manager.order_reassign', entityType: 'order', entityId: orderId, newValues: { previousWaiterId: row.responsible_waiter_id, waiterId: inputData.waiterId, reason: inputData.reason ?? null, shiftId: actor.id.toString(), status: row.status } } })
     return { id: orderIdRaw, responsibleWaiterId: parsed.data.waiterId }
   })
 }
@@ -337,7 +358,8 @@ export async function acceptWaiterResponsibilityHandover(session: StaffSession, 
     await eligibleWaiter(tx, session.id, row.branch_id)
     const orders = await tx.order.findMany({ where: { branchId: row.branch_id, responsibleWaiterId: row.requested_by, status: { in: ['new', 'preparing', 'ready'] } }, select: { id: true } })
     for (const order of orders) {
-      await tx.order.update({ where: { id: order.id }, data: { responsibleWaiterId: session.id } })
+      const moved = await tx.order.updateMany({ where: { id: order.id, responsibleWaiterId: row.requested_by, status: { in: ['new','preparing','ready'] }, paymentStatus: 'unpaid' }, data: { responsibleWaiterId: session.id } })
+      if (!moved.count) throw new OrderError('تغيرت مسؤولية الطلب، يرجى التحديث', 409)
       await tx.orderResponsibilityHistory.create({ data: { orderId: order.id, branchId: row.branch_id, assignedToId: session.id, assignedById: session.id, source: 'shift_handover', reason: `Accepted handover ${handoverId.toString()}` } })
     }
     await tx.waiterShiftHandover.update({ where: { id: handoverId }, data: { status: 'accepted', acceptedAt: new Date() } })
@@ -512,10 +534,11 @@ export async function acceptTableTransfer(session: StaffSession, transferIdRaw: 
     })
 
     for (const order of orders) {
-      await tx.order.update({
-        where: { id: order.id },
+      const moved = await tx.order.updateMany({
+        where: { id: order.id, cafeTableId: row.table_id, responsibleWaiterId: row.sender_waiter_id, status: { in: ['new','preparing','ready'] }, paymentStatus:'unpaid' },
         data: { responsibleWaiterId: session.id },
       })
+      if (!moved.count) throw new OrderError('تغيرت مسؤولية الطلب، يرجى التحديث', 409)
       await tx.orderResponsibilityHistory.create({
         data: {
           orderId: order.id,

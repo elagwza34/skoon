@@ -34,15 +34,18 @@ export default async function CashierPage() {
   let invoices: Awaited<ReturnType<typeof getCashierInvoices>>
   let catalog: Awaited<ReturnType<typeof getPosCatalog>>
   let sharedFloat: Awaited<ReturnType<typeof getSharedFloatSummary>>
-  let waiterWorkspace: Awaited<ReturnType<typeof getWaiterWorkspace>>
+  let waiterWorkspace: Pick<Awaited<ReturnType<typeof getWaiterWorkspace>>, 'openOrders'>
 
   try {
     ;[board, invoices, catalog, sharedFloat, waiterWorkspace] = await Promise.all([
       getShiftsBoard(session),
-      getCashierInvoices(session),
+      getCashierInvoices(session, { openOnly: session.role === 'cashier' }),
       getPosCatalog(session),
       getSharedFloatSummary(session),
-      getWaiterWorkspace(session),
+      getWaiterWorkspace(session).catch(error => {
+        if (session.role === 'cashier' && error instanceof ShiftError && error.status === 409) return { openOrders: [] }
+        throw error
+      }),
     ])
   } catch (error) {
     if (error instanceof ShiftError && error.message.includes('لا توجد وردية مفتوحة')) {

@@ -19,6 +19,7 @@ import { posDraftKey, restorePosDraft } from '@/lib/pos-draft'
 import { calculateInvoiceDiscounts } from '@/lib/invoice-discounts'
 import { calculateSnapshotTax } from '@/lib/invoice-tax'
 import { buildPaymentRequestPayload } from '@/lib/payment-request'
+import { receiptRequest, type ReceiptRequest } from '@/lib/receipt-print'
 import { ThermalReceiptPreview } from '@/components/cashier/thermal-receipt-preview'
 import type { InvoiceRow } from '@/lib/staff-invoices'
 import type { StaffOrderRow } from '@/lib/staff-orders'
@@ -82,7 +83,7 @@ export function PosCheckout({
   const [received, setReceived] = useState('')
   const [electronicConfirmed, setElectronicConfirmed] = useState(false)
   const [externalTransactionReference, setExternalTransactionReference] = useState('')
-  const [receipt, setReceipt] = useState<InvoiceRow | null>(null)
+  const [receipt, setReceipt] = useState<{ invoice: InvoiceRow; request: ReceiptRequest } | null>(null)
   const [dispatchRetry, setDispatchRetry] = useState<{
     id: string
     number: string
@@ -404,7 +405,7 @@ export function PosCheckout({
         })
         const payment = await paymentResponse.json().catch(() => ({}))
         if (!paymentResponse.ok) throw new Error(payment.error ?? 'فشل تحصيل طلب التيك أواي؛ لم يُرسل للمطبخ')
-        if (payment.invoice) setReceipt(payment.invoice as InvoiceRow)
+        if (payment.invoice) setReceipt({ invoice: payment.invoice as InvoiceRow, request: receiptRequest(payment.invoice.id, 'payment', catalog.draftScope.userId) })
         const dispatchResponse = await fetch(`/api/staff/orders/${data.id}/send`, { method: 'POST' })
         const dispatch = await dispatchResponse.json().catch(() => ({}))
         if (!dispatchResponse.ok) {
@@ -756,12 +757,13 @@ export function PosCheckout({
       )}
       {receipt ? (
         <ThermalReceiptPreview
-          invoice={receipt}
-          autoPrint
+          invoice={receipt.invoice}
+          key={receipt.request.operationId}
+          request={receipt.request}
           payment={{
-            paid: receipt.paid,
+            paid: receipt.invoice.paid,
             change: '0',
-            method: receipt.payments.at(-1)?.method ?? paymentMethod,
+            method: receipt.invoice.payments.at(-1)?.method ?? paymentMethod,
           }}
           onClose={() => setReceipt(null)}
         />

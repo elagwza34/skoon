@@ -2,7 +2,9 @@
 
 import { Modal } from '@/components/ui/modal'
 
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { flushSync } from 'react-dom'
+import { receiptRequest, submitReceipt, type ReceiptRequest } from '@/lib/receipt-print'
 import Image from 'next/image'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -20,70 +22,60 @@ export type ThermalPaymentResult = {
 type PaperWidth = '80mm' | '58mm'
 
 const money = (value: number | string) => formatCurrency(Number(value))
-export function ThermalReceiptPreview({ invoice, payment, autoPrint = false, onClose }: {
+export function ThermalReceiptPreview({ invoice, payment, request, onClose }: {
   invoice: InvoiceRow
   payment?: ThermalPaymentResult
-  autoPrint?: boolean
+  request?: ReceiptRequest
   onClose: () => void
 }) {
   const [paperWidth, setPaperWidth] = useState<PaperWidth>('80mm')
-  const printedAutomatically = useRef(false)
-  const printing = useRef(false)
   const logo = useRef<HTMLImageElement>(null)
-  const [isPrinting, setIsPrinting] = useState(false)
+  const [job, setJob] = useState(request)
+  const [uncertain, setUncertain] = useState(false)
   const [printedAt, setPrintedAt] = useState<Date | null>(null)
+  const isPrinting = !!job
 
-  function printReceipt() {
-    // Do not queue another browser print dialog while one is already pending.
-    // This is particularly important on kiosk workstations where repeated clicks
-    // would otherwise produce duplicate physical receipts.
-    if (printing.current) return
-    printing.current = true
-    setIsPrinting(true)
-    document.body.classList.add('skoon-thermal-printing')
-
-    let started = false
-    const startPrint = () => {
-      if (started) return
-      started = true
-      // A layout effect invokes print only after React has put this fresh value
-      // into the actual receipt DOM, avoiding stale timestamps and hydration work.
-      setPrintedAt(captureReceiptPrintTimestamp())
+  useEffect(() => {
+    if (!job) return
+    if (job.finished || job.submittedAt || job.invoiceId !== invoice.id) {
+      setJob(undefined)
+      return
     }
     const image = logo.current
-    if (image?.complete && image.naturalWidth > 0) startPrint()
+    let frame = 0
+    let dispose: (() => void) | undefined
+    const ready = () => {
+      clearTimeout(timer)
+      image?.removeEventListener('load', ready)
+      image?.removeEventListener('error', ready)
+      frame = requestAnimationFrame(() => {
+        flushSync(() => setPrintedAt(captureReceiptPrintTimestamp()))
+        const target = image?.closest<HTMLElement>('[data-thermal-preview]')
+        if (!target?.isConnected) {
+          setJob(undefined)
+          setUncertain(true)
+          return
+        }
+        dispose = submitReceipt(job, target, (unknown) => {
+          setUncertain(unknown)
+          setJob(undefined)
+        })
+      })
+    }
+    const timer = window.setTimeout(ready, 1500)
+    if (image?.complete) ready()
     else {
-      image?.addEventListener('load', startPrint, { once: true })
-      image?.addEventListener('error', startPrint, { once: true })
-      window.setTimeout(startPrint, 1500)
+      image?.addEventListener('load', ready)
+      image?.addEventListener('error', ready)
     }
-  }
-
-  useLayoutEffect(() => {
-    if (!printedAt || !printing.current) return
-    const frame = requestAnimationFrame(() => window.print())
-    return () => cancelAnimationFrame(frame)
-  }, [printedAt])
-
-  useEffect(() => {
-    const clearPrintTarget = () => {
-      document.body.classList.remove('skoon-thermal-printing')
-      printing.current = false
-      setIsPrinting(false)
-    }
-    window.addEventListener('afterprint', clearPrintTarget)
     return () => {
-      window.removeEventListener('afterprint', clearPrintTarget)
-      clearPrintTarget()
+      clearTimeout(timer)
+      image?.removeEventListener('load', ready)
+      image?.removeEventListener('error', ready)
+      cancelAnimationFrame(frame)
+      dispose?.()
     }
-  }, [])
-
-  useEffect(() => {
-    if (autoPrint && !printedAutomatically.current) {
-      printedAutomatically.current = true
-      printReceipt()
-    }
-  }, [autoPrint])
+  }, [job, invoice.id])
 
   const settlement = receiptSettlementBreakdown(invoice, payment)
   const createdAt = new Date(invoice.createdAt)
@@ -91,10 +83,9 @@ export function ThermalReceiptPreview({ invoice, payment, autoPrint = false, onC
   const orderType = invoice.orderType ?? 'dine_in'
   const isDineIn = orderType.toLowerCase() === 'dine_in'
 
-  return <Modal className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-2 sm:p-4" dir="rtl" aria-labelledby="thermal-receipt-title" onClose={onClose}>
+  return <Modal dismissible={!isPrinting} className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-2 sm:p-4" dir="rtl" aria-labelledby="thermal-receipt-title" onClose={onClose}>
     <style>{`@media print {
       @page { margin: 0; }
-      [data-thermal-receipt-shell] { width: 100% !important; max-width: 100% !important; overflow: visible !important; }
       .no-print { display: none !important; }
       [data-thermal-receipt] { color: black !important; }
       [data-thermal-receipt] * { color: black !important; }
@@ -103,11 +94,11 @@ export function ThermalReceiptPreview({ invoice, payment, autoPrint = false, onC
     <Card data-thermal-receipt-shell className="flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden">
       <header className="flex shrink-0 items-center justify-between gap-3 border-b bg-card px-4 py-3">
         <div><h2 id="thermal-receipt-title" className="font-bold">معاينة الإيصال الحراري</h2><p className="text-xs text-muted-foreground">لن يتغير التحصيل أو حالة الفاتورة بالطباعة.</p></div>
-        <Button variant="ghost" onClick={onClose} className="no-print">إغلاق</Button>
+        <Button variant="ghost" disabled={isPrinting} onClick={onClose} className="no-print">إغلاق</Button>
       </header>
       <div data-thermal-receipt-scroll className="overflow-y-auto bg-muted/30 p-4">
         <section
-          data-thermal-receipt
+          data-thermal-preview
           style={{
             '--thermal-content-width': paperWidth === '80mm' ? '71.5mm' : '50mm',
           } as CSSProperties}
@@ -151,7 +142,12 @@ export function ThermalReceiptPreview({ invoice, payment, autoPrint = false, onC
         <label className="flex items-center gap-2 text-sm">عرض الورق
           <select disabled={isPrinting} value={paperWidth} onChange={(event) => setPaperWidth(event.target.value as PaperWidth)} className="rounded border bg-background px-2 py-1 text-sm"><option value="80mm">80 مم</option><option value="58mm">58 مم</option></select>
         </label>
-        <Button onClick={printReceipt} disabled={isPrinting}>{isPrinting ? 'جارٍ الإرسال للطابعة…' : 'طباعة'}</Button>
+        {uncertain && <p role="alert">تعذر تأكيد الطباعة. تحقق من الطابعة قبل إعادة المحاولة.</p>}
+        <Button onClick={(event) => {
+          if (event.detail > 1 || job) return
+          setUncertain(false)
+          setJob(receiptRequest(invoice.id, 'manual', request?.cashierId))
+        }} disabled={isPrinting}>{isPrinting ? 'جارٍ الإرسال للطابعة…' : 'طباعة'}</Button>
       </footer>
     </Card>
   </Modal>
