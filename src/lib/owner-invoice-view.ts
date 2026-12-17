@@ -1,6 +1,6 @@
 ﻿/** Client-safe creation-date filtering and invoice face-value summaries. */
 export type InvoiceTab = 'open' | 'paid' | 'cancelled' | 'deleted'
-export type RangePreset = 'day' | 'week' | 'month' | 'custom' | 'all'
+export type RangePreset = 'day' | 'week' | 'calendarWeek' | 'month' | 'custom' | 'all'
 type InvoiceTimes = { fromTime?: string; toTime?: string }
 export type InvoiceRange = { from: string; to: string; error: string | null } & InvoiceTimes
 type ViewInvoice = { number: string; creator: string | null; createdAt: string; status: string; isArchived: boolean; total: string; remaining: string }
@@ -45,6 +45,7 @@ export function resolveInvoiceRange(preset: RangePreset, from: string, to: strin
   }
   const today = cairoDateKey(now)
   const start = new Date(`${today}T00:00:00Z`)
+  if (preset === 'calendarWeek') start.setUTCDate(start.getUTCDate() - ((start.getUTCDay() + 1) % 7))
   if (preset === 'week') start.setUTCDate(start.getUTCDate() - 6)
   if (preset === 'month') start.setUTCDate(1)
   return { from: start.toISOString().slice(0, 10), to: today, error: null }

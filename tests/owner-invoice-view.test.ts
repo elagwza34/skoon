@@ -1,8 +1,19 @@
 ﻿import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cairoDateKey, groupInvoiceDebts, invoiceBucket, invoiceView, resolveInvoiceRange } from '../src/lib/owner-invoice-view'
+import { cairoDateKey, groupInvoiceDebts, invoiceMatchesRange, invoiceBucket, invoiceView, resolveInvoiceRange } from '../src/lib/owner-invoice-view'
 
 const invoice = (overrides = {}) => ({ number: 'INV-1', creator: 'Ali', createdAt: '2026-11-15T23:00:00Z', status: 'open', isArchived: false, total: '100.10', remaining: '25.05', ...overrides })
+
+test('finance calendar week starts on Saturday in Cairo and includes the entire last selected day', () => {
+  const now = new Date('2026-11-15T23:00:00Z')
+  const week = resolveInvoiceRange('calendarWeek', '', '', now)
+  assert.deepEqual(week, { from: '2026-11-14', to: '2026-11-16', error: null })
+  assert.equal(invoiceMatchesRange('2026-11-13T21:59:59Z', week), false)
+  assert.equal(invoiceMatchesRange('2026-11-13T22:00:00Z', week), true)
+  assert.equal(invoiceMatchesRange('2026-11-16T21:59:59Z', week), true)
+  assert.equal(invoiceMatchesRange('2026-11-16T22:00:00Z', week), false)
+  assert.equal(resolveInvoiceRange('calendarWeek', '', '', new Date('2026-01-01T09:00Z')).from, '2025-12-27')
+})
 
 test('invoice debt report groups people by ID and distinguishes collection from cancellation', () => {
   const debt = { debtorId: '1', debtorName: 'Ali', amount: '100.10', paidAtAssignment: '30.00', assignedAt: '2026-11-16T09:00:00Z', reason: 'Fixture' }
