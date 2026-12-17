@@ -7,7 +7,7 @@ import { useMemo, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { EmptyState } from '@/components/ui/empty-state'
-import { invoiceMatchesRange, resolveInvoiceRange, type RangePreset } from '@/lib/owner-invoice-view'
+import { invoiceAmounts, invoiceMatchesRange, resolveInvoiceRange, type RangePreset } from '@/lib/owner-invoice-view'
 import { Input } from '@/components/ui/input'
 import { Segmented } from '@/components/ui/segmented'
 import { StatCard } from '@/components/ui/stat'
@@ -64,11 +64,12 @@ export function OwnerFinanceBoard({ data }: { data: OwnerFinanceWorkspace }) {
             <Input icon="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="ابحث برقم الفاتورة أو الفرع أو الطاولة" />
           </div>
         </div>
-        <p role="status" className="text-sm text-muted-foreground">
-          {range.error ?? <>عدد الفواتير: {formatNumber(rows.length)}
-            {range.from && <> · من <bdi>{range.from}</bdi> إلى <bdi>{range.to}</bdi> بتوقيت القاهرة</>}
+        <div role="status" className="text-sm text-muted-foreground">
+          {range.error ?? <>
+            {range.from && <p className="mb-2">من <bdi>{range.from}</bdi> إلى <bdi>{range.to}</bdi> بتوقيت القاهرة</p>}
+            <InvoiceTotals rows={rows} tab={tab} />
           </>}
-        </p>
+        </div>
       </div>
       {!range.error && <InvoiceTable rows={rows} />}
     </section>}
@@ -79,6 +80,33 @@ export function OwnerFinanceBoard({ data }: { data: OwnerFinanceWorkspace }) {
     {tab === 'vat' ? <VatSummary data={data} /> : null}
     {tab === 'audit' ? <Audit data={data} /> : null}
   </div></main>
+}
+
+function InvoiceTotals({ rows, tab }: { rows: OwnerFinanceWorkspace['invoices']; tab: 'open' | 'paid' }) {
+  const amounts = useMemo(() => invoiceAmounts(rows), [rows])
+  const details = [
+    ['قبل الخصم', amounts.subtotal],
+    ['الخصومات', amounts.discount],
+    ['الضريبة', amounts.tax],
+    ['المحصّل', amounts.paid],
+    ['المتبقي', amounts.remaining],
+  ] as const
+  return <div className="rounded-lg border bg-muted/30 p-3">
+    <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+      <span className="font-medium text-foreground">عدد الفواتير: {formatNumber(rows.length)}</span>
+      <span>{tab === 'paid' ? 'إجمالي الفواتير المدفوعة' : 'إجمالي الفواتير المفتوحة'}{' '}
+        <strong className="text-lg tabular-nums text-primary">{formatCurrency(Number(amounts.total))}</strong>
+      </span>
+    </div>
+    <dl className="mt-2 grid grid-cols-2 gap-3 border-t pt-2 sm:grid-cols-3 lg:grid-cols-5">
+      {details.map(([label, amount]) => <div key={label}>
+        <dt>{label}</dt>
+        <dd className="break-words font-semibold tabular-nums text-foreground">
+          {amount === null ? 'غير متاح' : formatCurrency(Number(amount))}
+        </dd>
+      </div>)}
+    </dl>
+  </div>
 }
 
 function Overview({ data }: { data: OwnerFinanceWorkspace }) { const s = data.summary; return <><section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5"><StatCard label="الإيراد المحصل" value={formatCurrency(s.collected)} icon="reports" hint="دفعات مكتملة فقط" /><StatCard label="المسترد" value={formatCurrency(s.refunded)} icon="trendingDown" hint="منفصل عن المحصل" /><StatCard label="صافي المحصل" value={formatCurrency(s.netCollected)} icon="trendingUp" hint="محصل ناقص مسترد" /><StatCard label="فواتير مفتوحة" value={formatNumber(s.openInvoices)} icon="orders" hint={`متبقي ${formatCurrency(s.outstanding)}`} /><StatCard label="فواتير مدفوعة" value={formatNumber(s.paidInvoices)} icon="pos" hint={`${formatNumber(s.completedPayments)} دفعات مكتملة`} /><StatCard label="العهدة المتاحة" value={formatCurrency(Number(data.float.available))} icon="pos" hint="من سجل العهدة" /><StatCard label="سلف تشغيلية معلقة" value={formatCurrency(Number(data.float.outstanding))} icon="shifts" hint="منفصلة عن الرواتب" /><StatCard label="صافي VAT للفواتير المؤهلة" value={formatCurrency(data.vat.netCollectedVat)} icon="reports" hint={`${data.vat.excluded.length} مستبعد دون تقدير`} /></section><Card><CardHeader><CardTitle>تنبيه الدقة المحاسبية</CardTitle></CardHeader><CardContent className="text-sm text-muted-foreground">الإيراد المحصل لا يعتمد على إجمالي الطلبات. VAT المعروض يخص الفواتير المؤهلة فقط، وتظهر الفواتير ذات الدفعات الجزئية أو المتعددة كمستبعدة في التقرير التفصيلي.</CardContent></Card></> }

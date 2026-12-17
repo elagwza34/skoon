@@ -1,8 +1,19 @@
 ﻿import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cairoDateKey, groupInvoiceDebts, invoiceMatchesRange, invoiceBucket, invoiceView, resolveInvoiceRange } from '../src/lib/owner-invoice-view'
+import { cairoDateKey, groupInvoiceDebts, invoiceAmounts, invoiceMatchesRange, invoiceBucket, invoiceView, resolveInvoiceRange } from '../src/lib/owner-invoice-view'
 
 const invoice = (overrides = {}) => ({ number: 'INV-1', creator: 'Ali', createdAt: '2026-11-15T23:00:00Z', status: 'open', isArchived: false, total: '100.10', remaining: '25.05', ...overrides })
+
+test('finance invoice totals preserve cents and separate face value from payments and balances', () => {
+  const a = { subtotal: '100.10', discount: '5.00', tax: '1.00', total: '96.10', paid: '80.00', remaining: '16.10' }
+  const b = { subtotal: '10.20', discount: '0.10', tax: '0.20', total: '10.30', paid: '10.30', remaining: '0' }
+  assert.deepEqual(invoiceAmounts([a, b]), {
+    subtotal: '110.30', discount: '5.10', tax: '1.20', total: '106.40', paid: '90.30', remaining: '16.10',
+  })
+  assert.equal(invoiceAmounts([b]).total, '10.30')
+  assert.equal(invoiceAmounts([a, { ...b, discountKnown: false }]).discount, null)
+  assert.ok(Object.values(invoiceAmounts([])).every(amount => amount === '0.00'))
+})
 
 test('finance calendar week starts on Saturday in Cairo and includes the entire last selected day', () => {
   const now = new Date('2026-11-15T23:00:00Z')

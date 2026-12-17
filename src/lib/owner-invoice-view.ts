@@ -73,6 +73,22 @@ function decimal(value: bigint): string {
   return `${sign}${absolute / 100n}.${String(absolute % 100n).padStart(2, '0')}`
 }
 
+type InvoiceAmounts = Record<'subtotal' | 'discount' | 'tax' | 'total' | 'paid' | 'remaining', string> & { discountKnown?: boolean }
+
+/** Sum only the displayed invoices. Completed payments can differ from face value. */
+export function invoiceAmounts(rows: readonly InvoiceAmounts[]) {
+  const sum = (field: keyof Omit<InvoiceAmounts, 'discountKnown'>) =>
+    decimal(rows.reduce((amount, row) => amount + cents(row[field]), 0n))
+  return {
+    subtotal: sum('subtotal'),
+    discount: rows.some(row => row.discountKnown === false) ? null : sum('discount'),
+    tax: sum('tax'),
+    total: sum('total'),
+    paid: sum('paid'),
+    remaining: sum('remaining'),
+  }
+}
+
 export function groupInvoiceDebts<T extends ViewInvoice & { paid: string; debt?: InvoiceDebtInfo }>(invoices: T[], range: InvoiceRange) {
   type DebtRow = { invoice: T; debt: InvoiceDebtInfo; paid: string; remaining: string; status: 'open' | 'paid' | 'cancelled' | 'adjusted' }
   const groups = new Map<string, { debtorId: string; debtorName: string; amount: bigint; paid: bigint; remaining: bigint; invoices: DebtRow[] }>()
